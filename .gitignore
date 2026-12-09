@@ -1,0 +1,8 @@
+.vercel
+.env*
+.claude/
+.env.*
+.vercel/
+.backups/
+.data/
+node_modules/
