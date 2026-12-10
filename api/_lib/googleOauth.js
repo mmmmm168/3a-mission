@@ -27,7 +27,7 @@ function authorizationUrl() {
   const redirectUri = process.env.GOOGLE_REDIRECT_URI;
   if (!clientId || !clientSecret || !redirectUri) throw new Error('Google OAuth is not configured.');
   const parsed = new URL(redirectUri);
-  if (parsed.protocol !== 'https:' || parsed.hostname !== '3a-mission-1.vercel.app'
+  if (parsed.protocol !== 'https:' || parsed.hostname !== '3a-mission.vercel.app'
     || parsed.pathname !== '/api/google/oauth/callback' || parsed.search || parsed.hash) {
     throw new Error('Google OAuth callback configuration is invalid.');
   }

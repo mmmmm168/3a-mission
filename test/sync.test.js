@@ -251,12 +251,12 @@ test('OAuth start requests only Drive app-data with the fixed callback and signe
   await withEnv({
     GOOGLE_CLIENT_ID: 'test-client-id',
     GOOGLE_CLIENT_SECRET: 'not-used-in-url',
-    GOOGLE_REDIRECT_URI: 'https://3a-mission-1.vercel.app/api/google/oauth/callback',
+    GOOGLE_REDIRECT_URI: 'https://3a-mission.vercel.app/api/google/oauth/callback',
     GOOGLE_OAUTH_SETUP_SECRET: 'x'.repeat(48),
   }, () => {
     const url = new URL(authorizationUrl());
     assert.equal(url.origin + url.pathname, 'https://accounts.google.com/o/oauth2/v2/auth');
-    assert.equal(url.searchParams.get('redirect_uri'), 'https://3a-mission-1.vercel.app/api/google/oauth/callback');
+    assert.equal(url.searchParams.get('redirect_uri'), 'https://3a-mission.vercel.app/api/google/oauth/callback');
     assert.equal(url.searchParams.get('scope'), 'https://www.googleapis.com/auth/drive.appdata');
     assert.equal(url.searchParams.get('access_type'), 'offline');
     assert.equal(verifyState(url.searchParams.get('state')), true);
@@ -266,13 +266,22 @@ test('OAuth start requests only Drive app-data with the fixed callback and signe
   });
 });
 
-test('OAuth start rejects an unapproved callback URI', async () => {
-  await withEnv({
-    GOOGLE_CLIENT_ID: 'test-client-id',
-    GOOGLE_CLIENT_SECRET: 'not-used-in-url',
-    GOOGLE_REDIRECT_URI: 'https://attacker.example/callback',
-    GOOGLE_OAUTH_SETUP_SECRET: 'x'.repeat(48),
-  }, () => assert.throws(() => authorizationUrl(), /callback configuration is invalid/));
+test('OAuth start rejects the old host and malformed callback URIs', async () => {
+  const invalidRedirectUris = [
+    'https://3a-mission-1.vercel.app/api/google/oauth/callback',
+    'http://3a-mission.vercel.app/api/google/oauth/callback',
+    'https://3a-mission.vercel.app/callback',
+    'https://3a-mission.vercel.app/api/google/oauth/callback?extra=1',
+    'https://3a-mission.vercel.app/api/google/oauth/callback#fragment',
+  ];
+  for (const redirectUri of invalidRedirectUris) {
+    await withEnv({
+      GOOGLE_CLIENT_ID: 'test-client-id',
+      GOOGLE_CLIENT_SECRET: 'not-used-in-url',
+      GOOGLE_REDIRECT_URI: redirectUri,
+      GOOGLE_OAUTH_SETUP_SECRET: 'x'.repeat(48),
+    }, () => assert.throws(() => authorizationUrl(), /callback configuration is invalid/));
+  }
 });
 
 test('OAuth state expires and token vault envelope authenticates its contents', async () => {

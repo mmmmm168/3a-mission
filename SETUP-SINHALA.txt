@@ -26,7 +26,7 @@ Required:
   GOOGLE_CLIENT_SECRET
     OAuth Web Client secret from Google Cloud.
   GOOGLE_REDIRECT_URI
-    https://3a-mission-1.vercel.app/api/google/oauth/callback
+    https://3a-mission.vercel.app/api/google/oauth/callback
   GOOGLE_OAUTH_SETUP_SECRET
     A new, randomly generated secret with at least 32 characters. Used only to
     authorize the one-time central-account OAuth setup request.
@@ -47,7 +47,7 @@ Optional, migration-only:
 Google Cloud OAuth setup
 ------------------------
 Add this exact authorized redirect URI to the OAuth Web Client:
-  https://3a-mission-1.vercel.app/api/google/oauth/callback
+  https://3a-mission.vercel.app/api/google/oauth/callback
 
 The callback route is implemented at api/google/oauth/callback.js. This URI is
 for the deployed project domain, but the project's Vercel Root Directory and
