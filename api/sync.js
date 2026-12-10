@@ -1,6 +1,7 @@
 /* 3A Mission cloud sync API (Vercel serverless function).
-   A tiny authenticated key/value store on top of Vercel Blob.
-   The browser encrypts everything (AES-GCM) before upload, so the blob store only ever holds ciphertext.
+   Uses the existing private Blob store unless GOOGLE_DRIVE_SYNC_ENABLED selects
+   the shared Google Drive app-data backend. The browser encrypts sync records
+   with AES-GCM before upload.
 
    Environment variables (Vercel -> Project -> Settings -> Environment Variables):
      SYNC_KEY               the secret sync key you choose (long random text)
@@ -76,10 +77,10 @@ function sameOrigin(req) {
 
 async function blobReady() {
   try {
-    await list({ prefix: PREFIX, limit: 1 });
+    await list({ prefix: PREFIX, limit: 1, access: 'private' });
     return { ready: true, error: '' };
   } catch (e) {
-    return { ready: false, error: 'Vercel Blob access failed. Verify that this project is connected to the private Blob store with read/write access.' };
+    return { ready: false, error: 'Vercel Blob access failed. Verify that this project is connected to the private Blob store with read/write access (including VERCEL_OIDC_TOKEN and BLOB_STORE_ID, or BLOB_READ_WRITE_TOKEN).' };
   }
 }
 
@@ -108,14 +109,17 @@ async function readText(pathname) {
 }
 
 async function removeOne(pathname) {
-  try { await del(pathname); return true; } catch (e) { /* fall back to url lookup */ }
-  const r = await list({ prefix: pathname, limit: 10 });
+  try { await del(pathname, { access: 'private' }); return true; } catch (e) { /* fall back to url lookup */ }
+  const r = await list({ prefix: pathname, limit: 10, access: 'private' });
   const hit = r.blobs.find((x) => x.pathname === pathname);
-  if (hit) { await del(hit.url); return true; }
+  if (hit) { await del(hit.url, { access: 'private' }); return true; }
   return false;
 }
 
 module.exports = async (req, res) => {
+  if (process.env.GOOGLE_DRIVE_SYNC_ENABLED === 'true') {
+    return require('./google-sync')(req, res);
+  }
   res.setHeader('Cache-Control', 'no-store');
   try {
     const url = new URL(req.url, 'http://x');

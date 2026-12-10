@@ -40,8 +40,8 @@
 </script>
 
 <script id="cloud-sync">
-/* Cloud sync: keeps passcode, Face ID, photos, notes, files and progress identical in every browser / Chrome profile.
-   Everything is encrypted in the browser (AES-GCM, key derived from your sync key) and stored through /api/sync.
+/* Cloud sync: shares app data, photos, notes, files and progress across browser profiles.
+   Device passcodes and biometrics are excluded. Data is encrypted in the browser (AES-GCM) before upload.
    localStorage + the three IndexedDB databases are synced item by item. */
 (()=>{
 'use strict';
@@ -53,11 +53,13 @@ const L=localStorage;
 const KNOWN={'photos3a':[{name:'p',keyPath:'id'}],'Mission2028Files':[{name:'files',keyPath:'id'}],'files3a-pdf':[{name:'f',keyPath:'id'}]};
 const PART=2400000;                               /* characters per uploaded part (server limit is ~4.4 MB) */
 const K_OLD_KEY='__3a_sync_key',K_BASE='__3a_sync_base',K_DIRTY='__3a_sync_dirty',K_LAST='__3a_sync_last',K_SKIP='__3a_sync_skip',K_RL='__3a_sync_rl';
-const internal=k=>typeof k==='string'&&(k.indexOf('__3a_sync')===0||/cache/i.test(k));
-const te=new TextEncoder(),td=new TextDecoder();
+const DEVICE_ONLY=new Set(['m3a_face','m3a_pv','m3a_pc_h','m3a_pc_n','m3a_pc_s','m3a_passcode','m3a_siri_speaker_profile','m3a_siri_eagle_key','m3a_siri_eagle_profile']);
+const K_CONFLICTS='__3a_sync_conflicts';
+const internal=k=>typeof k==='string'&&(k.indexOf('__3a_sync')===0||/cache/i.test(k)||DEVICE_ONLY.has(k));
+const te=new TextEncoder(),td=new TextDecoder(),apiEtags=Object.create(null);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const lget=k=>{try{return N.get.call(L,k)}catch(e){return null}};
-const lset=(k,v)=>{try{N.set.call(L,k,v)}catch(e){}};
+const lset=(k,v)=>{try{N.set.call(L,k,v);return true}catch(e){return false}};
 const ldel=k=>{try{N.rem.call(L,k)}catch(e){}};
 const jload=(k,d)=>{try{const v=JSON.parse(lget(k));return v&&typeof v==='object'?v:d}catch(e){return d}};
 const legacyKeyCleanupFailed=(()=>{try{N.rem.call(L,K_OLD_KEY);return N.get.call(L,K_OLD_KEY)!==null}catch(e){return true}})();
@@ -67,10 +69,15 @@ function h53(s){let h1=0xdeadbeef,h2=0x41c6ce57;for(let i=0;i<s.length;i++){cons
 
 let base=jload(K_BASE,{items:{}});if(!base.items)base.items={};
 let dirty=jload(K_DIRTY,{i:{},s:{}});if(!dirty.i)dirty.i={};if(!dirty.s)dirty.s={};
-let authorized=false,frozen=false,applying=0,booted=false,running=false,again=false,timer=null,CK=null,pendingPull=0;
+let authorized=false,frozen=false,applying=0,booted=false,running=false,again=false,timer=null,CK=null,pendingPull=0,conflictRetryCount=0,recoveryCleanupRequest=null;
 const status={state:'idle',msg:'',last:+lget(K_LAST)||0};
-const saveBase=()=>lset(K_BASE,JSON.stringify(base));
-const saveDirty=()=>lset(K_DIRTY,JSON.stringify(dirty));
+const saveBase=()=>{if(!lset(K_BASE,JSON.stringify(base)))throw new Error('The local sync checkpoint could not be saved. Free browser storage and retry sync.')};
+const saveDirty=()=>{if(!lset(K_DIRTY,JSON.stringify(dirty)))throw new Error('The local sync queue could not be saved. The IndexedDB change was cancelled; free browser storage and retry.')};
+function reportQueueFailure(message){
+ status.state='error';status.msg=message;
+ try{window.dispatchEvent(new CustomEvent('cloudsync',{detail:status}))}catch(e){}
+ paintBadge();
+}
 
 /* ---------------- change tracking ---------------- */
 function schedule(ms){if(!authorized||!booted||frozen)return;clearTimeout(timer);timer=setTimeout(()=>runSync('push'),ms==null?4000:ms)}
@@ -80,10 +87,15 @@ Storage.prototype.clear=function(){if(frozen&&this===L)return;const r=N.clr.appl
 try{
  const P=IDBObjectStore.prototype,dbn=s=>{try{return s.transaction.db.name}catch(e){return''}};
  const mark=(s,key)=>{const d=dbn(s);if(!KNOWN[d]||applying||frozen)return;
-  if(key===undefined)dirty.s[d+'|'+s.name]=1;else dirty.i[iid(d,s.name,key)]=1;saveDirty();schedule()};
- ['put','add'].forEach(m=>{const o=P[m];P[m]=function(v,k){try{mark(this,k!==undefined?k:(v&&this.keyPath?v[this.keyPath]:undefined))}catch(e){}return o.apply(this,arguments)}});
- const od=P.delete;P.delete=function(k){try{mark(this,(k&&typeof k==='object'&&!Array.isArray(k))?undefined:k)}catch(e){}return od.apply(this,arguments)};
- const oc=P.clear;P.clear=function(){try{mark(this,undefined)}catch(e){}return oc.apply(this,arguments)};
+  const target=key===undefined?dirty.s:dirty.i,id=key===undefined?d+'|'+s.name:iid(d,s.name,key),had=Object.prototype.hasOwnProperty.call(target,id),previous=target[id];
+  target[id]=1;
+  try{saveDirty()}catch(error){if(had)target[id]=previous;else delete target[id];
+   const message='The local sync queue could not be saved. The IndexedDB change was cancelled; free browser storage and retry.';
+   reportQueueFailure(message);throw error}
+  schedule()};
+ ['put','add'].forEach(m=>{const o=P[m];P[m]=function(v,k){mark(this,k!==undefined?k:(v&&this.keyPath?v[this.keyPath]:undefined));return o.apply(this,arguments)}});
+ const od=P.delete;P.delete=function(k){mark(this,(k&&typeof k==='object'&&!Array.isArray(k))?undefined:k);return od.apply(this,arguments)};
+ const oc=P.clear;P.clear=function(){mark(this,undefined);return oc.apply(this,arguments)};
 }catch(e){console.warn('sync: IndexedDB hooks failed',e)}
 const iid=(d,s,k)=>'idb:'+d+':'+s+':'+JSON.stringify(k);
 const parseIid=id=>{const m=/^idb:([^:]+):([^:]+):(.*)$/.exec(id);return m&&{db:m[1],store:m[2],key:JSON.parse(m[3])}};
@@ -149,38 +161,96 @@ async function api(op,o){o=o||{};
  let last;
  for(let a=0;a<3;a++){
   try{
-   const r=await fetch(url,{method:o.body!=null?'POST':'GET',headers:o.body!=null?{'content-type':'text/plain'}:{},body:o.body,cache:'no-store',credentials:'same-origin'});
-   if(r.status===404&&op==='get')return null;
+   const headers={'X-3A-Sync-Protocol':'3'};
+   if(o.body!=null)headers['content-type']='text/plain';
+   if(op==='put'){
+    if(apiEtags[o.name])headers['If-Match']=apiEtags[o.name];
+    else headers['If-None-Match']='*';
+   }
+   const r=await fetch(url,{method:o.body!=null?'POST':'GET',headers,body:o.body,cache:'no-store',credentials:'same-origin'});
+   if(r.status===404&&(op==='get'||op==='legacyget')){if(op==='get')delete apiEtags[o.name];return null}
    if(r.status===401){const e=new Error('Sync authorization required.');e.fatal=true;e.authRequired=true;throw e}
-   if(!r.ok){let m='';try{m=(await r.json()).error}catch(e){}const e=new Error(m||('Server error '+r.status));if(r.status<500){e.fatal=true}throw e}
-   return op==='get'?await r.text():await r.json()
-  }catch(e){last=e;if(e.fatal)throw e;await sleep(600*(a+1))}}
+   if(!r.ok){let m='';try{m=(await r.json()).error}catch(e){}const e=new Error(m||('Server error '+r.status));if(r.status===409||r.status===412){e.conflict=true;e.fatal=true}else if(r.status<500){e.fatal=true}throw e}
+   if(op==='get'&&r.headers.get('etag'))apiEtags[o.name]=r.headers.get('etag');
+   if(op==='put'&&r.headers.get('etag'))apiEtags[o.name]=r.headers.get('etag');
+   return op==='get'||op==='legacyget'?await r.text():await r.json()
+  }catch(e){last=e;if(e.fatal)throw e;await sleep(Math.min(5000,500*(2**a)))}}
  throw last}
-async function getManifest(){const t=await api('get',{name:'manifest'});if(t==null)return{items:{}};
+function requestRecoveryCleanup(){
+ if(!authorized||recoveryCleanupRequest)return;
+ recoveryCleanupRequest=api('cleanup-recovery',{body:'{}'})
+  .catch(()=>console.warn('sync: expired recovery cleanup will retry later'))
+  .finally(()=>{recoveryCleanupRequest=null});
+}
+async function getManifest(){requestRecoveryCleanup();const t=await api('get',{name:'manifest'});if(t==null)return{v:1,items:{}};
  const m=JSON.parse(await decStr(t));if(!m.items)m.items={};return m}
-async function putManifest(m){await api('put',{name:'manifest',body:await encStr(JSON.stringify(m))})}
+async function putManifest(m){m.v=2;await api('put',{name:'manifest',body:await encStr(JSON.stringify(m))})}
+async function sha256str(value){
+ const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',te.encode(value)));
+ return Array.from(digest,x=>x.toString(16).padStart(2,'0')).join('')
+}
 async function downloadItem(ent){const parts=[];for(let i=0;i<ent.n;i++){const t=await api('get',{name:ent.b+'.'+i});if(t==null)throw new Error('A cloud file is missing.');parts.push(t)}
- return JSON.parse(await decStr(parts.join('')))}
+ const text=parts.join('');if(ent.h&&await sha256str(text)!==ent.h)throw new Error('A cloud file failed its integrity check.');
+ return JSON.parse(await decStr(text))}
+async function importLegacyData(){
+ const current=await getManifest();
+ if(Object.keys(current.items).length)throw new Error('Google Drive already contains sync data. Automatic import is stopped to avoid overwriting it.');
+ const legacyText=await api('legacyget',{name:'manifest'});
+ if(!legacyText)throw new Error('The previous Blob sync manifest could not be found.');
+ const legacy=JSON.parse(await decStr(legacyText));
+ if(!legacy||!legacy.items||typeof legacy.items!=='object'||Array.isArray(legacy.items))throw new Error('The previous sync manifest is invalid.');
+ const items={},keys=Object.keys(legacy.items);
+ let copied=0,skipped=0,checked=0;
+ for(const id of keys){
+  if(id.indexOf('ls:')===0&&internal(id.slice(3))){skipped++;continue}
+  if(id.indexOf('ls:')!==0&&id.indexOf('idb:')!==0){skipped++;continue}
+  if(id.indexOf('idb:')===0){let parsed;try{parsed=parseIid(id)}catch(e){}if(!parsed||!KNOWN[parsed.db]||!KNOWN[parsed.db].some(s=>s.name===parsed.store)){skipped++;continue}}
+  const entry=legacy.items[id];
+  if(!entry||typeof entry!=='object'){throw new Error('A previous sync record is invalid.')}
+  const migrated=Object.assign({},entry);
+  if(!entry.d){
+   if(typeof entry.b!=='string'||!/^d\\/[a-z0-9]+$/i.test(entry.b)||!Number.isSafeInteger(entry.n)||entry.n<1||entry.n>1000)throw new Error('A previous sync record has invalid file references.');
+   const parts=[];
+   for(let i=0;i<entry.n;i++){
+    const part=await api('legacyget',{name:entry.b+'.'+i});
+    if(part==null)throw new Error('A previous sync file is missing.');
+    parts.push(part);
+   }
+   const ciphertext=parts.join('');
+   if(entry.h&&await sha256str(ciphertext)!==entry.h)throw new Error('A previous sync file failed its integrity check.');
+   JSON.parse(await decStr(ciphertext));
+   migrated.h=await sha256str(ciphertext);
+   for(let i=0;i<parts.length;i++)await api('put',{name:entry.b+'.'+i,body:parts[i]});
+   checked++;
+  }
+  items[id]=migrated;
+  copied++;
+ }
+ await putManifest({v:2,items});
+ return{copied,skipped,checked};
+}
 async function uploadItem(payload){
  const text=await encStr(JSON.stringify(payload));const b='d/'+Date.now().toString(36)+Math.random().toString(36).slice(2,8);
  const n=Math.max(1,Math.ceil(text.length/PART));
  for(let i=0;i<n;i++)await api('put',{name:b+'.'+i,body:text.slice(i*PART,(i+1)*PART)});
- return{b,n}}
+ return{b,n,h:await sha256str(text)}}
 
 /* ---------------- planning ---------------- */
 function lsSnapshot(){const o={};for(let i=0;i<L.length;i++){const k=N.key.call(L,i);if(!internal(k))o[k]=lget(k)}return o}
 async function plan(manifest,mode){
  const prefer=(mode==='boot'||mode==='push'||mode==='auto')?'remote':'local';
- const rem=manifest.items,B=base.items,pull=[],push=[];
+ const rem=manifest.items,B=base.items,pull=[],push=[],conflicts=[];
  const snap=lsSnapshot(),ids=new Set();
  for(const k in snap)ids.add('ls:'+k);
- for(const id in rem)if(id.indexOf('ls:')===0)ids.add(id);
- for(const id in B)if(id.indexOf('ls:')===0)ids.add(id);
+ for(const id in rem)if(id.indexOf('ls:')===0&&!internal(id.slice(3)))ids.add(id);
+ for(const id in B)if(id.indexOf('ls:')===0&&!internal(id.slice(3)))ids.add(id);
  for(const id of ids){
-  const k=id.slice(3),has=Object.prototype.hasOwnProperty.call(snap,k),h=has?h53(snap[k]):null;
+  const k=id.slice(3);if(internal(k))continue;
+  const has=Object.prototype.hasOwnProperty.call(snap,k),h=has?h53(snap[k]):null;
   const R=rem[id],Bi=R?B[id]:undefined;                       /* base is meaningless if the cloud lost the entry */
-  const lc=h!==(Bi?Bi.h:null),rc=(R?R.ts:0)!==(Bi?Bi.ts:0);
+  const lc=h!==(Bi?Bi.h:null),rc=(R?(R.rev||R.ts):0)!==(Bi?(Bi.rev||Bi.ts):0);
   if(!lc&&!rc)continue;
+  if(lc&&rc)conflicts.push({id,kind:'ls',value:has?snap[k]:null,deleted:!has,remoteTs:R?R.ts:0});
   if(rc&&(!lc||prefer==='remote'))pull.push(id);else if(lc)push.push(id)}
  /* IndexedDB records */
  const local=await localIdbKeys(),idIds=new Set(Object.keys(local));
@@ -190,15 +260,16 @@ async function plan(manifest,mode){
  for(const id of idIds){
   const R=rem[id],Bi=R?B[id]:undefined,p=parseIid(id);if(!p||!KNOWN[p.db])continue;
   const has=!!local[id],isDirty=!!dirty.i[id];
-  const rc=(R?R.ts:0)!==(Bi?Bi.ts:0);
+  const rc=(R?(R.rev||R.ts):0)!==(Bi?(Bi.rev||Bi.ts):0);
   let lc;
   if(!Bi)lc=has;                                               /* never synced: new here */
   else lc=isDirty||(!has&&!!dStores[p.db+'|'+p.store]);        /* edited, or removed (store was touched) */
+  if(lc&&rc)conflicts.push({id,kind:'idb',deleted:!has,remoteTs:R?R.ts:0});
   if(!Bi&&!has&&R&&!R.d){pull.push(id);continue}
   if(!lc&&!rc)continue;
   if(!has&&!R)continue;
   if(rc&&(!lc||prefer==='remote'))pull.push(id);else if(lc)push.push(id)}
- return{pull,push,snap,local}}
+ return{pull,push,snap,local,conflicts}}
 
 /* ---------------- run ---------------- */
 function setStatus(state,msg){status.state=state;status.msg=msg||'';try{window.dispatchEvent(new CustomEvent('cloudsync',{detail:status}))}catch(e){}paintBadge()}
@@ -211,28 +282,168 @@ async function applyPull(ids,manifest,onProg){
   }else{const p=parseIid(id);
    if(R.d)await idbDel(p);else{const pl=await downloadItem(R);await idbPut(p,dec(pl.row))}}
   const h=id.indexOf('ls:')===0&&!R.d?h53(lget(id.slice(3))||''):undefined;
-  base.items[id]={h:id.indexOf('ls:')===0?(R.d?null:h):undefined,ts:R.ts};
+  base.items[id]={h:id.indexOf('ls:')===0?(R.d?null:h):undefined,ts:R.ts,rev:R.rev||R.ts};
   if(id.indexOf('ls:')!==0)delete dirty.i[id];
   if(n%5===0){saveBase();saveDirty()}}
  saveBase();saveDirty()}
-const lsetRaw=(k,v)=>{try{N.set.call(L,k,v)}catch(e){}};const ldelRaw=k=>{try{N.rem.call(L,k)}catch(e){}};
+const lsetRaw=(k,v)=>N.set.call(L,k,v);const ldelRaw=k=>N.rem.call(L,k);
+async function preserveConflicts(pl,manifest){
+ if(!pl.conflicts.length)return 0;
+ let count=0;
+ for(const conflict of pl.conflicts){
+  let payload=null;
+  if(!conflict.deleted){
+   if(conflict.kind==='ls')payload={v:conflict.value};
+   else{
+    const p=parseIid(conflict.id),row=p&&await idbGet(p);
+    if(row===undefined)continue;
+    payload={row:await enc(row)};
+   }
+  }
+  const suffix=Date.now().toString(36)+Math.random().toString(36).slice(2,8);
+  const entry=conflict.deleted?{d:1,n:0,b:''}:await uploadItem(payload);
+  entry.ts=Date.now();entry.rev=crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2);
+  entry.conflictOf=conflict.id;
+  entry.conflictKind=conflict.kind;
+  entry.conflictDeleted=!!conflict.deleted;
+  entry.conflictAt=Date.now();
+  entry.sourceTs=conflict.remoteTs;
+  manifest.items['conflict/'+suffix]=entry;
+  count++;
+ }
+ if(count)await putManifest(manifest);
+ return count;
+}
+
+async function showConflicts(){
+ try{
+  const manifest=await getManifest();
+  const items=Object.keys(manifest.items).filter(id=>{
+   const entry=manifest.items[id];
+   return entry&&!entry.resolved&&((id.indexOf('conflict/')===0&&entry.conflictOf)||(id.indexOf('deleted/')===0&&entry.deletedOf));
+  }).sort((a,b)=>(manifest.items[b].recoveryAt||manifest.items[b].conflictAt||0)-(manifest.items[a].recoveryAt||manifest.items[a].conflictAt||0));
+  const rows=items.map(id=>{
+   const entry=manifest.items[id];
+   const deleted=!!entry.deletedOf,source=deleted?entry.deletedOf:entry.conflictOf,when=entry.recoveryAt||entry.conflictAt;
+   const label=!deleted&&entry.conflictKind==='ls'?source.slice(3):source;
+   return '<div class="sxF" style="text-align:left;margin-top:12px"><b>'+esc(deleted?'Deleted: '+label:'Conflict: '+label)+'</b>'
+    +'<div>Saved '+esc(new Date(when||0).toLocaleString())+'</div>'
+    +'<button class="sxB" data-cs="restore-conflict" data-id="'+esc(id)+'">'+(deleted?'Restore deleted item':'Restore this saved version')+'</button>'
+    +(deleted?'<button class="sxB red" data-cs="clear-deletion-recovery" data-id="'+esc(id)+'">Clear recovery copy</button>':'')
+    +'</div>';
+  }).join('');
+  await showCard('<h2>Sync recovery copies</h2><p>'+(items.length?'Recovery copies are shared across authorized devices. Restoring one makes it current for every device. Deleted records remain here until manually cleared.':'No unresolved recovery copies.')+'</p>'
+   +rows+'<button class="g" id="csClose">Close</button>');
+ }catch(error){toast(error.message||'Could not load recovery copies.')}
+}
+
+function recoveryParts(entry){
+ if(!entry||typeof entry.b!=='string'||!/^(d|r)\/[a-z0-9]+$/i.test(entry.b)
+  ||!Number.isSafeInteger(entry.n)||entry.n<1||entry.n>1000)throw new Error('Recovery copy has invalid file references.');
+ return Array.from({length:entry.n},(_,index)=>entry.b+'.'+index)
+}
+async function updateRecoveryParts(op,entry,id){
+ if(op==='untrash'&&entry&&entry.b.indexOf('r/')===0){
+  const result=await api('restore-recovery',{body:JSON.stringify({id})});
+  if(result.restored!==entry.n)throw new Error('Some recovery files could not be restored.');
+  return;
+ }
+ const names=recoveryParts(entry);
+ for(let i=0;i<names.length;i+=100){
+  const batch=names.slice(i,i+100),result=await api(op,{body:JSON.stringify(batch)});
+  const changed=op==='untrash'?result.restored:result.removed;
+  if(changed!==batch.length)throw new Error('Some recovery files could not be updated. The recovery copy was not cleared.');
+ }
+}
+
+async function restoreConflict(id){
+ const manifest=await getManifest(),entry=manifest.items[id];
+ const deleted=id.indexOf('deleted/')===0,conflict=id.indexOf('conflict/')===0;
+ if(!entry||(!deleted&&!conflict)||(deleted?!entry.deletedOf:!entry.conflictOf)||entry.resolved)throw new Error('Recovery copy is no longer available.');
+ const source=deleted?entry.deletedOf:entry.conflictOf;
+ if(deleted)await updateRecoveryParts('untrash',entry,id);
+ if(source.indexOf('ls:')===0){
+  const key=source.slice(3);
+  if(internal(key))throw new Error('Device security data cannot be restored from cloud sync.');
+  if(!deleted&&entry.conflictDeleted)ldelRaw(key);
+  else{const payload=await downloadItem(entry);lsetRaw(key,payload.v)}
+ }else{
+  const parsed=parseIid(source);
+  if(!parsed||!KNOWN[parsed.db])throw new Error('Recovery copy has an unsupported data type.');
+  dirty.i[source]=1;saveDirty();
+  if(!deleted&&entry.conflictDeleted)await idbDel(parsed);
+  else{const payload=await downloadItem(entry);await idbPut(parsed,dec(payload.row))}
+ }
+ entry.resolved=true;entry.resolvedAt=Date.now();
+ await putManifest(manifest);
+ closeRoot();schedule(250);toast('Recovery copy restored. Syncing it to all devices…');
+}
+
+async function clearDeletionRecovery(id){
+ const manifest=await getManifest(),entry=manifest.items[id];
+ if(!entry||id.indexOf('deleted/')!==0||!entry.deletedOf||entry.resolved)throw new Error('Deletion recovery copy is no longer available.');
+ try{await updateRecoveryParts('del',entry)}catch(error){
+  try{await updateRecoveryParts('untrash',entry,id)}catch(restoreError){
+   throw new Error('Could not clear the recovery copy or restore all its files. The recovery copy may need manual repair.');
+  }
+  throw error;
+ }
+ delete manifest.items[id];
+ try{await putManifest(manifest)}catch(error){
+  try{
+   const latest=await getManifest();
+   if(!latest.items[id]){latest.items[id]=entry;await putManifest(latest)}
+   await updateRecoveryParts('untrash',entry,id);
+  }catch(restoreError){
+   throw new Error('Could not clear the recovery manifest or restore its files. The recovery copy may need manual repair.');
+  }
+  throw error;
+ }
+ let closed=true;
+ if(entry.b.indexOf('r/')===0){
+  try{await api('close-recovery',{body:JSON.stringify({id})})}
+  catch(error){closed=false;console.error('Drive recovery clear finalization failed.')}
+ }
+ closeRoot();
+ toast(closed?'Recovery copy cleared from sync. Its files were moved to Drive trash.':'Recovery copy cleared; server-side cleanup finalization will be retried.');
+}
+async function askClearDeletionRecovery(id){
+ const manifest=await getManifest(),entry=manifest.items[id];
+ if(!entry||id.indexOf('deleted/')!==0||!entry.deletedOf||entry.resolved)throw new Error('Deletion recovery copy is no longer available.');
+ await showCard('<h2>Clear recovery copy?</h2><p>This removes the deleted item from the shared recovery list for all authorized devices and moves its encrypted files to Google Drive trash.</p>'
+  +'<button id="csConfirmClearRecovery" data-id="'+esc(id)+'">Clear recovery copy</button><button class="g" id="csClose">Cancel</button>');
+}
 async function applyPush(ids,snap,local,onProg){
  if(!ids.length)return;
- const m=await getManifest();                                  /* re-read so other devices' newer entries are kept */
- const garbage=[];let n=0;
- for(const id of ids){
-  onProg&&onProg(++n,ids.length);const ts=Date.now()+n;let ent,h;
-  if(id.indexOf('ls:')===0){const k=id.slice(3);
-   if(Object.prototype.hasOwnProperty.call(snap,k)){h=h53(snap[k]);ent=Object.assign({ts},await uploadItem({v:snap[k]}))}else{ent={ts,d:1,n:0,b:''}}
-  }else{const p=parseIid(id);const row=local[id]?await idbGet(p):undefined;
-   if(row!==undefined){ent=Object.assign({ts},await uploadItem({row:await enc(row)}))}else{ent={ts,d:1,n:0,b:''}}}
-  const old=m.items[id];if(old&&old.b)for(let i=0;i<old.n;i++)garbage.push(old.b+'.'+i);
-  m.items[id]=ent;base.items[id]={h:id.indexOf('ls:')===0?(ent.d?null:h):undefined,ts:ts};
-  if(id.indexOf('ls:')!==0)delete dirty.i[id];
-  if(n%8===0){await putManifest(m);saveBase();saveDirty()}}
- await putManifest(m);saveBase();
- dirty.s={};saveDirty();
- for(let i=0;i<garbage.length;i+=100)try{await api('del',{body:JSON.stringify(garbage.slice(i,i+100))})}catch(e){}}
+ let checkpointBase=JSON.stringify(base),checkpointDirty=JSON.stringify(dirty),committed=false;
+ try{
+  const m=await getManifest();                                  /* re-read so other devices' newer entries are kept */
+  const garbage=[];let n=0;
+  for(const id of ids){
+   onProg&&onProg(++n,ids.length);const ts=Date.now()*1000+Math.floor(Math.random()*1000),rev=crypto.randomUUID?crypto.randomUUID():ts.toString(36)+Math.random().toString(36).slice(2);let ent,h;
+   if(id.indexOf('ls:')===0){const k=id.slice(3);
+    if(Object.prototype.hasOwnProperty.call(snap,k)){h=h53(snap[k]);ent=Object.assign({ts},await uploadItem({v:snap[k]}))}else{ent={ts,d:1,n:0,b:''}}
+   }else{const p=parseIid(id);const row=local[id]?await idbGet(p):undefined;
+    if(row!==undefined){ent=Object.assign({ts},await uploadItem({row:await enc(row)}))}else{ent={ts,d:1,n:0,b:''}}}
+   ent.rev=rev;
+   const old=m.items[id];if(old&&old.b){
+    if(ent.d){
+     const recovery=await api('register-recovery',{body:JSON.stringify({sourceBase:old.b,n:old.n})});
+     m.items[recovery.id]=Object.assign({},old,{b:recovery.b,deletedOf:id,
+      recoveryAt:Date.parse(recovery.deletedAt),deletedAt:recovery.deletedAt,expiresAt:recovery.expiresAt});
+     for(let i=0;i<old.n;i++)garbage.push(old.b+'.'+i)
+    }else for(let i=0;i<old.n;i++)garbage.push(old.b+'.'+i)
+   }
+   m.items[id]=ent;base.items[id]={h:id.indexOf('ls:')===0?(ent.d?null:h):undefined,ts:ts,rev:rev};
+   if(id.indexOf('ls:')!==0)delete dirty.i[id];
+   if(n%8===0){await putManifest(m);saveBase();saveDirty();checkpointBase=JSON.stringify(base);checkpointDirty=JSON.stringify(dirty);committed=true}}
+  await putManifest(m);saveBase();committed=true;
+  dirty.s={};saveDirty();
+  for(let i=0;i<garbage.length;i+=100)await api('del',{body:JSON.stringify(garbage.slice(i,i+100))})
+ }catch(error){
+  if(!committed){base=JSON.parse(checkpointBase);dirty=JSON.parse(checkpointDirty);saveBase();saveDirty()}
+  throw error
+ }}
 
 async function runSync(mode){
  if(!authorized)return{ok:false,reason:'nokey'};
@@ -244,6 +455,8 @@ async function runSync(mode){
   setStatus('syncing','Checking cloud…');
   const manifest=await getManifest();
   const pl=await plan(manifest,mode);
+  const savedConflicts=await preserveConflicts(pl,manifest);
+  if(savedConflicts)toast(savedConflicts+' conflicting change'+(savedConflicts===1?' was':'s were')+' saved for recovery.');
   if(mode==='boot'){
    if(pl.pull.length){
     frozen=true;                                                /* nothing may overwrite what we are about to restore */
@@ -267,17 +480,19 @@ async function runSync(mode){
    await applyPush(pl.push,pl.snap,pl.local,(a,b)=>{if(mode==='boot')progress('Uploading… '+a+' / '+b)});
    result.pushed=pl.push.length}
   status.last=Date.now();lset(K_LAST,String(status.last));
+  conflictRetryCount=0;
   setStatus('ok',pendingPull?'Newer data is waiting from another device.':'Up to date.');
  }catch(e){
   console.error('cloud sync',e);result={ok:false,error:e.message||String(e)};
   if(e&&e.authRequired){authorized=false;setStatus('badkey','Sync authorization expired. Enter SYNC_KEY again.');if(!root)setTimeout(()=>{if(!root)askKey({err:'Sync authorization expired. Enter SYNC_KEY again.'})},0)}
   else if(e&&e.name==='OperationError'){setStatus('badkey','This sync key does not match the data in the cloud.')}
+  else if(e&&e.conflict){conflictRetryCount++;setStatus('conflict','Another device changed sync data. Your local changes are retained; checking again.');if(conflictRetryCount<=2)again=true}
   else setStatus('error',e.message||'Sync failed.')
  }finally{running=false;if(again){again=false;schedule(1500)}}
  return result}
 
 /* ---------------- UI ---------------- */
-let root=null,badge=null,bar=null;
+let root=null,badge=null,bar=null,migrationAvailable=false,migrationRequired=false,migrationError='';
 const css='#csRoot{position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;background:rgba(0,0,0,.86);font:15px/1.45 -apple-system,system-ui,"Segoe UI",sans-serif;color:#fff;padding:20px;-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px)}'
 +'#csRoot .csC{width:min(380px,100%);background:#1c1c1e;border-radius:22px;padding:24px 22px;text-align:center;box-shadow:0 20px 60px #000a}'
 +'#csRoot h2{margin:0 0 6px;font-size:21px}#csRoot p{margin:6px 0 14px;color:#c7c7cc;font-size:14px}'
@@ -291,17 +506,20 @@ function ensureStyle(){if(document.getElementById('csStyle'))return;const s=docu
 function whenBody(fn){if(document.body)fn();else document.addEventListener('DOMContentLoaded',fn,{once:true})}
 function closeRoot(){if(root){root.remove();root=null}}
 function showCard(html){return new Promise(res=>{whenBody(()=>{ensureStyle();if(!root){root=document.createElement('div');root.id='csRoot';document.body.appendChild(root)}root.innerHTML='<div class="csC">'+html+'</div>';res(root)})})}
+async function showMigrationCard(){
+ await showCard('<h2>Import existing sync data?</h2><p>The old shared Blob data will be copied into Google Drive. Device passcodes and biometric profiles are excluded. The original Blob data will not be deleted.</p><div class="csE" id="csErr">'+esc(migrationError)+'</div><button id="csMigrate">Import existing data</button><button class="g" id="csMigrationSkip">Not now</button>');
+}
 function progress(msg){/* Sync work stays fully in the background; no blocking popup is shown. */}
 function paintBadge(){whenBody(()=>{ensureStyle();
  if(!badge){badge=document.createElement('div');badge.id='csBadge';document.body.appendChild(badge)}
- badge.className=status.state==='syncing'?'on busy':(status.state==='badkey'||status.state==='error')?'on bad':status.state==='ok'?'on':'';
+ badge.className=status.state==='syncing'||status.state==='conflict'?'on busy':(status.state==='badkey'||status.state==='error')?'on bad':status.state==='ok'?'on':'';
  if(status.state==='ok'&&!pendingPull)setTimeout(()=>{if(status.state==='ok')badge.className=''},2500);
  if(pendingPull&&booted){pendingPull=0}
  if(bar){bar.remove();bar=null}})}
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function askKey(opts){
  opts=opts||{};
- await showCard('<h2>Sync key</h2><p>'+(opts.intro||'Enter your sync key once on this browser profile. Your passcode, Face ID, photos and notes will then be the same everywhere.')+'</p>'
+ await showCard('<h2>Sync key</h2><p>'+(opts.intro||'Enter your sync key once on this browser profile. Your app data, photos, files and notes will then stay in sync across devices. Passcode and biometric data remain on this device.')+'</p>'
   +'<input id="csIn" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Your sync key"><div class="csE" id="csErr">'+esc(opts.err||'')+'</div>'
   +'<button id="csGo">Connect</button><button class="g" id="csSkip">'+(opts.cancel||'Not now')+'</button>');
  const inp=root.querySelector('#csIn');try{inp.focus()}catch(e){}}
@@ -314,7 +532,7 @@ async function doConnect(){
  if(input)input.value='';
  setErr('Checking…');
  try{
-  const authRes=await fetch(new URL('api/sync?op=authorize',location.href),{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({key}),cache:'no-store',credentials:'same-origin'});
+  const authRes=await fetch(new URL('api/sync?op=authorize',location.href),{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded','X-3A-Sync-Protocol':'3'},body:new URLSearchParams({key}),cache:'no-store',credentials:'same-origin'});
   const auth=await authRes.json();
   if(!authRes.ok||!auth.authorized){key='';setErr(auth.error||'Sync authorization failed.');return}
   CK=await deriveKey(key);
@@ -323,9 +541,13 @@ async function doConnect(){
   authorized=true;
   const pingRes=await fetch(new URL('api/sync?op=ping',location.href),{cache:'no-store',credentials:'same-origin'});
   const pr=await pingRes.json();
+  migrationAvailable=!!pr.migrationAvailable;
+  migrationError=pr.migrationError||'';
+  migrationRequired=migrationAvailable&&!pr.driveManifestPresent&&(!!pr.legacyManifestPresent||!!migrationError);
   if(!pr.auth){authorized=false;setErr('Sync authorization could not be established.');return}
   ldel(K_SKIP);booted=false;
-  if(!pr.configured){booted=true;setStatus('error',pr.blobError||'Sync is not set up on the server yet.');closeRoot();return}
+  if(!pr.configured){booted=true;setStatus('error',pr.driveError||pr.blobError||'Sync is not set up on the server yet.');closeRoot();return}
+ if(migrationRequired){booted=true;await showMigrationCard();return}
  }catch(e){key='';setErr('Cannot reach the server or store the local encryption key. Check your connection and try again.');return}
  progress('Connecting…');
  const r=await runSync('boot');
@@ -337,6 +559,23 @@ function toast(msg){whenBody(()=>{let t=document.getElementById('csToast');if(!t
 async function onClick(el,e){
  const id=(el&&(el.id||el.getAttribute&&el.getAttribute('data-cs')))||'';
  if(id==='csGo')doConnect();
+ else if(id==='csMigrate'){
+  const button=root&&root.querySelector('#csMigrate');if(button){button.disabled=true;button.textContent='Importing…'}
+  try{
+   const result=await importLegacyData();migrationRequired=false;
+   const sync=await runSync('boot');
+   if(sync&&sync.pulled)return;
+   booted=true;closeRoot();startLive();
+   toast('Imported '+result.copied+' records; skipped '+result.skipped+' device-only or unsupported records.');
+  }catch(error){if(button){button.disabled=false;button.textContent='Retry import'}setErr(error.message||'Import failed. The original data remains available.')}
+ }
+ else if(id==='csMigrationSkip'){authorized=false;booted=true;closeRoot();setStatus('nokey','')}
+ else if(id==='csClose')closeRoot();
+ else if(id==='sxCsRecover')showConflicts();
+ else if(id==='sxCsMigration'){if(authorized)showMigrationCard();else askKey({intro:'Enter your sync key to import the existing shared data into Google Drive.'})}
+ else if(id==='restore-conflict'){try{await restoreConflict(el.getAttribute('data-id'))}catch(error){toast(error.message||'Could not restore the recovery copy.')}}
+ else if(id==='clear-deletion-recovery'){try{await askClearDeletionRecovery(el.getAttribute('data-id'))}catch(error){toast(error.message||'Could not open deletion recovery options.')}}
+ else if(id==='csConfirmClearRecovery'){try{await clearDeletionRecovery(el.getAttribute('data-id'))}catch(error){toast(error.message||'Could not clear the deletion recovery copy.')}}
  else if(id==='csSkip'){lset(K_SKIP,'1');closeRoot();if(!authorized)setStatus('nokey','')}
  else if(id==='csBar')location.reload();
  else if(id==='sxCsNow'){toast('Syncing…');const r=await runSync('push');toast(r&&r.ok?'Synced.':(r&&r.error)||'Sync failed.')}
@@ -351,9 +590,11 @@ window.__cloud={
   const on=authorized,msg=!on?'Not connected. Enter your sync key to keep every browser profile identical automatically.':(status.state==='badkey'?'⚠︎ '+esc(status.msg):status.state==='error'?'⚠︎ '+esc(status.msg):'Connected · last synced '+ago(status.last));
   return '<div class="sxT1" style="margin-top:22px">Cloud Sync</div><div class="sxF" style="margin-top:0">'+msg+'</div>'
    +(on?'<button class="sxB" id="sxCsNow" data-cs="sxCsNow">Sync now</button>':'')
+   +(on?'<button class="sxB" id="sxCsRecover" data-cs="sxCsRecover">Review recovery copies</button>':'')
+   +(migrationRequired?'<button class="sxB" id="sxCsMigration" data-cs="sxCsMigration">Import existing sync data…</button>':'')
    +'<button class="sxB" id="sxCsKey" data-cs="sxCsKey">'+(on?'Re-authorize this browser…':'Enter sync key…')+'</button>'
    +(on?'<button class="sxB red" id="sxCsOff" data-cs="sxCsOff">Turn off on this browser</button>':'')
-   +'<div class="sxF">Everything is encrypted on this device before it is uploaded. Changes are sent a few seconds after you make them and new data is checked every time you open the app.</div>'},
+   +'<div class="sxF">App data is encrypted on this device before upload. Passcode hashes and biometric profiles stay on this device. Changes upload when online; other-device changes are checked on open and about once a minute while the app is visible.</div>'},
  status:()=>Object.assign({},status),sync:()=>runSync('push'),isOn:()=>authorized};
 
 /* ---------------- boot ---------------- */
@@ -369,12 +610,16 @@ async function boot(){
  if(legacyKeyCleanupFailed||syncLinkCleanupFailed){setStatus('error','Could not remove a previously stored sync key from this browser.');booted=true;return}
  let ping=null;
  try{const r=await fetch(new URL('api/sync?op=ping',location.href),{cache:'no-store',credentials:'same-origin'});if(r.ok&&/json/.test(r.headers.get('content-type')||''))ping=await r.json()}catch(e){}
- if(!ping||!ping.configured){setStatus('error',ping?(ping.blobError||ping.error||'Sync is not set up on the server.'):'Offline.');booted=true;window.addEventListener('online',()=>boot(),{once:true});return}
+ migrationAvailable=!!(ping&&ping.migrationAvailable);
+ migrationError=(ping&&ping.migrationError)||'';
+ migrationRequired=!!(migrationAvailable&&!ping.driveManifestPresent&&(ping.legacyManifestPresent||migrationError));
+ if(!ping||!ping.configured){setStatus('error',ping?(ping.driveError||ping.blobError||ping.error||'Sync is not set up on the server.'):'Offline.');booted=true;window.addEventListener('online',()=>boot(),{once:true});return}
  if(!ping.auth){authorized=false;booted=true;if(lget(K_SKIP)==='1'){setStatus('nokey','');return}
   await askKey({});return}
  authorized=true;
  try{CK=await loadCryptoKey()}catch(e){setStatus('error','The local sync encryption key could not be loaded.');booted=true;return}
  if(!CK){booted=true;await askKey({intro:'Enter your existing sync key once to unlock encryption on this browser.'});return}
+ if(migrationRequired){booted=true;await showMigrationCard();return}
  let t=setTimeout(()=>progress('Checking cloud…'),700);
  const r=await runSync('boot');clearTimeout(t);
  if(r&&r.pulled)return;                                         /* page is reloading */

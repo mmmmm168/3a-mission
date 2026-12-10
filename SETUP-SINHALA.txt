@@ -1,16 +1,151 @@
-3A MISSION - Cloud Sync setup (eka parak witharai)
+3A Mission - Central Google Drive Sync Operator Guide
 
-1) Me folder eka Vercel ekata deploy karanna (kalin wage). package.json + api/sync.js eka ekka yanawa.
-2) Vercel -> oyage project -> Storage -> Create -> Blob -> Access: PRIVATE -> project ekata connect karanna.
-   (Private store ekak hadana eka hondai, mulinma hadapu ekama thiyenawa nam ekama use karanna puluwan.)
-3) Vercel -> Settings -> Environment Variables -> aluth ekak:
-      Name : SYNC_KEY
-      Value: lamayekuta hithaganna bari nathi, deergha secret ekak (udaharana: mission-8f3k29xq-p0z7w-2028)
-   Save karala -> Deployments -> Redeploy.
-4) Edam Chrome profile eke site eka open karanna. "Sync key" screen eka enawa -> SYNC_KEY eka gahala Connect.
-   Anith profile / phone ekath ehemai (eka parak key eka gahanna).
-   Short cut: https://oyage-site/#sync=OYAGE_KEY  kiyala open kalath key eka auto set wenawa.
-5) Settings -> Transfer Data -> yata thiyenawa "Cloud Sync" (Sync now / key maaru / off).
+Deployment caution
+------------------
+The Vercel project's Root Directory has not been verified. Confirm it before
+deploying. These changes are in the repository root; the duplicate "3A MISSION/"
+directory was intentionally left untouched.
 
-Eka profile ekaka thiyena data, anith profile eke open karama auto enawa. Photo ekak add kalama thapparu 4kin cloud ekata yanawa.
-Data okkoma browser eke encrypt wela thamai upload wenne.
+Keep the existing private Vercel Blob store connected. Google Drive mode still
+uses it for the encrypted OAuth refresh-token vault and the shared manifest
+lock. The store connection normally supplies VERCEL_OIDC_TOKEN and
+BLOB_STORE_ID, or BLOB_READ_WRITE_TOKEN. Do not delete the Blob store or its
+existing sync data.
+
+Environment variables
+---------------------
+Set these only in Vercel server-side Environment Variables. Do not place any
+secret in HTML, JavaScript, a URL, a commit, or a browser-visible config.
+
+Required:
+  SYNC_KEY
+    Keep the existing shared sync key. All devices that know this key access
+    the same global sync dataset; it is not an individual user identity.
+  GOOGLE_CLIENT_ID
+    OAuth Web Client ID from Google Cloud.
+  GOOGLE_CLIENT_SECRET
+    OAuth Web Client secret from Google Cloud.
+  GOOGLE_REDIRECT_URI
+    https://3a-mission-1.vercel.app/api/google/oauth/callback
+  GOOGLE_OAUTH_SETUP_SECRET
+    A new, randomly generated secret with at least 32 characters. Used only to
+    authorize the one-time central-account OAuth setup request.
+  GOOGLE_TOKEN_ENCRYPTION_KEY
+    A new base64-encoded random 32-byte key. It encrypts the refresh token at
+    rest in the private Blob vault. Keep a secure backup; rotating it requires
+    reauthorizing and replacing the stored token.
+  GOOGLE_DRIVE_SYNC_ENABLED
+    Set to "true" to route sync traffic to Google Drive. Otherwise the existing
+    Blob sync route remains active.
+
+Optional, migration-only:
+  GOOGLE_DRIVE_MIGRATION_ENABLED
+    Set to "true" only for an explicitly approved import from the existing
+    Blob dataset. Once verified, set it back to "false" to close legacy reads.
+    The import requires an authorized device and an explicit in-app action.
+
+Google Cloud OAuth setup
+------------------------
+Add this exact authorized redirect URI to the OAuth Web Client:
+  https://3a-mission-1.vercel.app/api/google/oauth/callback
+
+The callback route is implemented at api/google/oauth/callback.js. This URI is
+for the deployed project domain, but the project's Vercel Root Directory and
+deployed route have not been verified. Verify both before using the callback.
+The current implementation intentionally allows only this production callback
+host, so OAuth is not configured for Vercel preview URLs.
+The OAuth request asks only for:
+  https://www.googleapis.com/auth/drive.appdata
+
+Authorize the central Google account once through the protected route:
+  GET /api/google/oauth/start
+The request must carry GOOGLE_OAUTH_SETUP_SECRET as a Bearer authorization
+header. Do not put that secret in a URL or browser page. Run the request from a
+trusted administrative environment without recording request headers, then
+open only the returned Google authorization URL. The callback stores the
+encrypted refresh token server-side and does not return it to the browser.
+
+The consent screen is External and in Testing. Google Testing-mode refresh
+tokens for this Drive scope expire after seven days. Reliable unattended
+production sync therefore requires resolving the consent-screen publishing
+and verification status before relying on long-term authorization.
+
+Data and authorization model
+----------------------------
+The app has no server-verifiable per-user identity. SYNC_KEY is a shared access
+gate, not proof of an individual user's identity. Anyone who knows it can
+access the same global dataset. Do not claim per-user isolation. If individual
+authorization or isolation is later required, add a real server-verifiable
+user identity model as a separate approved design.
+
+The central Google account authorizes the backend once. OAuth credentials and
+the refresh token stay server-side; app users do not authorize their own Drive
+accounts. App passcodes, Face ID, and other device-local authentication remain
+separate and are excluded from sync. Ordinary app data continues to be
+encrypted in the browser with the existing SYNC_KEY-derived key.
+
+Blob import and recovery
+------------------------
+The existing Blob dataset is not copied automatically and is never deleted by
+the import action. Before migration, take and verify an independent backup,
+deploy the updated client and have devices reload before enabling Drive, and
+confirm the Drive dataset is empty. The backend rejects old unversioned clients
+after cutover so they cannot upload device-only security fields. An authorized
+device can then import from the app's explicit
+"Import existing data" prompt while both Drive sync and migration are enabled.
+The import validates encrypted records, omits device-only security fields, and
+writes the new manifest last. If interrupted, retrying is safe for identical
+copied files; the Blob source remains unchanged. The importer refuses to merge
+into a non-empty Drive manifest.
+
+After Drive sync starts, deleting a synced record creates an encrypted shared
+recovery copy before the live manifest records the deletion. Copies remain
+recoverable for 90 days from the server-recorded deletion time, or until an
+authorized user restores or manually clears them. After expiry, automatic
+cleanup permanently removes only the dedicated recovery-copy files from Drive
+app-data. Clearing removes the recovery entry from active sync and moves its
+chunks to Google Drive trash; Google's trash retention still applies.
+
+දින 90ක මකාදැමුණු දත්ත ප්‍රතිසාධන කාලය
+--------------------------------------
+මකා දැමූ දත්තයක ප්‍රතිසාධන පිටපත නිර්මාණය කරන විට සේවාදායකය UTC වේලාව සටහන්
+කරයි. කල් ඉකුත්වන වේලාව එම වේලාවට හරියටම පැය 24 බැගින් වූ දින 90ක් එකතු
+කර ගණනය කරයි; උපාංගයේ වේලාව හෝ දේශීය වේලා කලාපය භාවිත නොකරයි. නැවත උත්සාහ
+කිරීම් හෝ සමකාලීන සමමුහුර්තකරණ නිසා මුල් වේලාව දිගු නොවේ. දින 90 සම්පූර්ණ
+වූ පසු අනුමත සමමුහුර්ත ඉල්ලීමකදී හෝ Vercel හි දිනපතා කාලසටහන්ගත කාර්යයේදී
+පසුබිම් පිරිසිදු කිරීම ක්‍රියාත්මක වේ.
+එය වලංගු කල් ඉකුත්වීමක් තහවුරු කළ, වෙන්වූ recovery පිටපත් ගොනු පමණක් Drive
+app-data වෙතින් ස්ථිරව මකා දමයි. වේලාව වලංගු නොවේ නම් ගොනුව මකා නොදමයි.
+සක්‍රීය දත්ත, manifest, OAuth token, lock ගොනු සහ පැරණි Blob දත්ත මෙම
+පිරිසිදු කිරීමෙන් වෙනස් නොවේ.
+
+ස්වයංක්‍රීය කාලසටහන්ගත පිරිසිදු කිරීම
+-------------------------------------
+Vercel Cron මඟින් දිනපතා UTC 03:00ට recovery පිටපත් පිරිසිදු කිරීම කැඳවීමට
+`vercel.json` හි කාලසටහන සකසා ඇත. Vercel Hobby සැලැස්මට දිනකට එක් වරක්
+කාලසටහනක් නොමිලේ ලබාගත හැකි නමුත් ආරම්භක වේලාව පැයක් දක්වා වෙනස් විය හැක.
+මෙම කාර්යය ක්‍රියාත්මක වන්නේ production deployment එකක පමණි.
+
+Vercel Production environment එකට `CRON_SECRET` නමින් අවම වශයෙන් අහඹු,
+ශක්තිමත් බයිට් 32ක රහසක් එක් කරන්න. Vercel එය කාලසටහන් ඉල්ලීමේ
+`Authorization: Bearer ...` ශීර්ෂය ලෙස යවයි. සේවාදායකය එය constant-time
+සසඳා, නියමිත කාලසටහන් ශීර්ෂයද පරීක්ෂා කරයි. රහස් අගය මෙම ගොනුවට හෝ
+මූලාශ්‍ර කේතයට නොදමන්න. මෙම repository වෙනස් කිරීමෙන් Vercel සැකසුම හෝ
+production environment variable එක ස්වයංක්‍රීයව සකස් නොවේ; අගය ආරක්ෂිතව
+එක් කර, වෙනම අනුමැතියෙන් production deployment කළ පසු පමණක් කාලසටහන
+ක්‍රියාත්මක වේ. Vercel විසින් එක් එක් ඉල්ලීමට වෙනම කල් ඉකුත්වන අත්සනක්
+නොදෙන බැවින්, නැවත යැවීම වැළැක්වීමේදී පිරිසිදු කිරීමේ පවතින idempotency
+සහ සමමුහුර්තකරණ lock මත රඳා පවතී.
+
+Disabling GOOGLE_DRIVE_SYNC_ENABLED returns the API to Blob mode; it does not
+copy later Drive writes back to Blob. Do not use that as a blind rollback after
+Drive writes begin. First preserve current Drive data and follow a separately
+approved recovery or reverse-migration procedure.
+
+Validation before production use
+--------------------------------
+Run the local Node tests and syntax checks first. Then use an approved preview
+deployment and test central OAuth, key authorization, two-device sync,
+offline edits, conflict recovery, integrity failures, and import interruption.
+Production deployment, Vercel settings, environment variables, and production
+data must not be changed without separate approval.
