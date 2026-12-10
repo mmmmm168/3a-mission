@@ -268,23 +268,33 @@ async function findFiles(name, trashed) {
   return files[0] || null;
 }
 
-async function fileEtag(fileId) {
+function versionValidator(version) {
+  if (typeof version !== 'string' || !/^(0|[1-9]\d*)$/.test(version)) {
+    throw new Error('Google Drive did not return a valid revision validator; sync is paused to prevent overwrites.');
+  }
+  return '"' + version + '"';
+}
+
+async function fileValidator(fileId) {
   const response = await driveRequest('/files/' + encodeURIComponent(fileId) + '?' + new URLSearchParams({
     fields: 'id,name,version',
   }).toString(), { method: 'GET' });
   if (!response.ok) throw new Error('Google Drive could not read sync metadata.');
-  return response.headers.get('etag');
+  const metadata = await response.json();
+  if (!metadata || metadata.id !== fileId) {
+    throw new Error('Google Drive returned invalid sync metadata; sync is paused to prevent overwrites.');
+  }
+  return versionValidator(metadata.version);
 }
 
 async function getFile(name) {
   const file = await findFiles(name);
   if (!file) return null;
-  const before = await fileEtag(file.id);
-  if (!before) throw new Error('Google Drive did not return a revision validator; sync is paused to prevent overwrites.');
+  const before = await fileValidator(file.id);
   const response = await driveRequest('/files/' + encodeURIComponent(file.id) + '?alt=media', { method: 'GET' });
   if (!response.ok) throw new Error('Google Drive could not download sync data.');
   const body = await response.text();
-  const after = await fileEtag(file.id);
+  const after = await fileValidator(file.id);
   if (before !== after) {
     const error = new Error('Sync revision changed while downloading; refresh and retry.');
     error.status = 412;
@@ -440,7 +450,7 @@ async function putFile(name, body, conditions) {
     throw error;
   }
 
-  const etag = current ? await fileEtag(current.id) : null;
+  const etag = current ? await fileValidator(current.id) : null;
   if (current && (!etag || etag !== ifMatch)) {
     const error = new Error('Sync revision changed; refresh and retry.');
     error.status = 412;
@@ -453,7 +463,6 @@ async function putFile(name, body, conditions) {
   const multipart = multipartBody(metadata, body);
   const query = new URLSearchParams({ uploadType: 'multipart', fields: 'id,name,version' });
   const headers = { 'content-type': 'multipart/related; boundary=' + multipart.boundary };
-  if (current) headers['If-Match'] = ifMatch;
   const uploadUrl = (current ? DRIVE_UPLOAD + '/' + encodeURIComponent(current.id) : DRIVE_UPLOAD) + '?' + query.toString();
   const send = async (token) => fetch(uploadUrl, {
       method: current ? 'PATCH' : 'POST',
@@ -474,11 +483,15 @@ async function putFile(name, body, conditions) {
   }
   if (!response.ok) throw new Error('Google Drive could not save sync data.');
   const updated = await response.json();
-  if (!updated || typeof updated.id !== 'string') {
+  if (!updated || typeof updated.id !== 'string' || (current && updated.id !== current.id)) {
     throw new Error('Google Drive returned an invalid sync-file response.');
   }
-  const updatedEtag = await fileEtag(updated.id);
-  if (!updatedEtag) throw new Error('Google Drive did not return a revision validator; sync is paused to prevent overwrites.');
+  const updatedEtag = versionValidator(updated.version);
+  if (await fileValidator(updated.id) !== updatedEtag) {
+    const error = new Error('Sync revision changed during save; refresh and retry.');
+    error.status = 412;
+    throw error;
+  }
   if (name === 'manifest') {
     const saved = await getFile(name);
     if (!saved || saved.etag !== updatedEtag || saved.body !== body) {

@@ -244,7 +244,11 @@ function makeGoogleDriveStore() {
     failDeleteOnce(name) { failDeleteName = name; },
     async fetch(input, options) {
       const url = new URL(String(input));
-      requests.push({ method: options.method, url: String(input) });
+      requests.push({
+        method: options.method,
+        url: String(input),
+        ifMatch: options.headers && options.headers['If-Match'],
+      });
       if (url.origin === 'https://oauth2.googleapis.com') {
         return new Response(JSON.stringify({ access_token: 'mock-access-token', expires_in: 3600 }), {
           status: 200,
@@ -259,7 +263,11 @@ function makeGoogleDriveStore() {
         const matches = Array.from(files.values()).filter((file) => (
           (!nameMatch || file.name === nameMatch[1]) && file.trashed === wantTrashed
         ));
-        return new Response(JSON.stringify({ files: matches.map(({ id, name, version, trashed }) => ({ id, name, version, trashed })) }), {
+        return new Response(JSON.stringify({ files: matches.map(({ id, name, version, trashed }) => {
+          const result = { id, name, trashed };
+          if (version !== undefined) result.version = String(version);
+          return result;
+        }) }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         });
@@ -272,13 +280,15 @@ function makeGoogleDriveStore() {
           if (!file) return new Response('', { status: 404 });
           file.body = part.body;
           file.version = ++nextVersion;
-          return new Response(JSON.stringify({ id: file.id, name: file.name, version: file.version }), {
+          const metadata = { id: file.id, name: file.name };
+          if (file.version !== undefined) metadata.version = String(file.version);
+          return new Response(JSON.stringify(metadata), {
             status: 200,
             headers: { 'content-type': 'application/json' },
           });
         }
         const file = makeFile(part.metadata.name, part.body, false);
-        return new Response(JSON.stringify({ id: file.id, name: file.name, version: file.version }), {
+        return new Response(JSON.stringify({ id: file.id, name: file.name, version: String(file.version) }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         });
@@ -303,14 +313,14 @@ function makeGoogleDriveStore() {
           const patch = JSON.parse(options.body);
           file.trashed = !!patch.trashed;
           file.version = ++nextVersion;
-          return new Response(JSON.stringify({ id: file.id, name: file.name, version: file.version }), {
+          return new Response(JSON.stringify({ id: file.id, name: file.name, version: String(file.version) }), {
             status: 200,
             headers: { 'content-type': 'application/json' },
           });
         }
-        return new Response(JSON.stringify({ id: file.id, name: file.name, version: file.version }), {
+        return new Response(JSON.stringify({ id: file.id, name: file.name, version: String(file.version) }), {
           status: 200,
-          headers: { etag: 'drive-etag-' + file.version, 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json' },
         });
       }
       throw new Error('Unexpected mocked Drive request: ' + url);
@@ -705,72 +715,62 @@ test('Manifest lock serializes writers using Blob ETag conditions', async () => 
   });
 });
 
-test('Drive manifest updates reject stale ETags and send If-Match for accepted writes', async () => {
-  const blob = makeConditionalBlobStore();
-  const originalFetch = global.fetch;
-  let metadataReads = 0;
-  let uploadHeaders = null;
-  global.fetch = async (input, options) => {
-    const url = String(input);
-    if (url === 'https://oauth2.googleapis.com/token') {
-      return new Response(JSON.stringify({ access_token: 'test-access-token', expires_in: 3600 }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    if (url.includes('/drive/v3/files?')) {
-      return new Response(JSON.stringify({ files: [{ id: 'manifest-file', name: 'manifest' }] }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    if (url.includes('/upload/drive/v3/files/manifest-file?')) {
-      uploadHeaders = options.headers;
-      return new Response(JSON.stringify({ id: 'manifest-file' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    if (url.includes('/drive/v3/files/manifest-file?alt=media')) {
-      return new Response('current-body', {
-        status: 200,
-        headers: { 'content-type': 'text/plain' },
-      });
-    }
-    if (url.includes('/drive/v3/files/manifest-file?')) {
-      metadataReads++;
-      return new Response(JSON.stringify({ id: 'manifest-file', version: metadataReads }), {
-        status: 200,
-        headers: { etag: metadataReads < 3 ? 'drive-etag-current' : 'drive-etag-next' },
-      });
-    }
-    throw new Error('Unexpected mocked request: ' + url);
-  };
-  try {
-    await withEnv({
-      GOOGLE_CLIENT_ID: 'test-client-id',
-      GOOGLE_CLIENT_SECRET: 'test-client-secret',
-      GOOGLE_TOKEN_ENCRYPTION_KEY: Buffer.alloc(32, 12).toString('base64'),
-    }, async () => {
-      blob.seed(
-        '3a-sync-control/google-refresh-token.enc',
-        encryptToken({ refresh_token: 'test-refresh-token', scope: 'drive.appdata' }),
-      );
-      await withBlobSdk(blob, async () => {
-        await assert.rejects(
-          putFile('manifest', 'stale-body', { ifMatch: 'drive-etag-old' }),
-          (error) => error.status === 412,
-        );
-        assert.equal(uploadHeaders, null);
+test('Drive File.version supports creation, polling, changed revisions, and stale-write rejection', async () => {
+  await withDriveHarness(async ({ driveStore }) => {
+    const created = await putFile('manifest', 'initial-body', { ifNoneMatch: '*' });
+    assert.equal(created.etag, '"1"');
 
-        const result = await putFile('manifest', 'current-body', { ifMatch: 'drive-etag-current' });
-        assert.equal(uploadHeaders['If-Match'], 'drive-etag-current');
-        assert.equal(result.etag, 'drive-etag-next');
-      });
-    });
-  } finally {
-    global.fetch = originalFetch;
-  }
+    const firstPoll = await getFile('manifest');
+    const secondPoll = await getFile('manifest');
+    assert.equal(firstPoll.body, 'initial-body');
+    assert.equal(firstPoll.etag, created.etag);
+    assert.equal(secondPoll.etag, firstPoll.etag);
+
+    await assert.rejects(
+      putFile('manifest', 'stale-body', { ifMatch: '"0"' }),
+      (error) => error.status === 412,
+    );
+    const updated = await putFile('manifest', 'updated-body', { ifMatch: created.etag });
+    assert.equal(updated.etag, '"2"');
+    const updatedPoll = await getFile('manifest');
+    assert.equal(updatedPoll.body, 'updated-body');
+    assert.equal(updatedPoll.etag, updated.etag);
+
+    const driveUpdates = driveStore.requests.filter((request) => (
+      request.method === 'PATCH' && request.url.includes('/upload/drive/v3/files/')
+    ));
+    assert.equal(driveUpdates.length, 1);
+    assert.equal(driveUpdates[0].ifMatch, undefined);
+  });
+});
+
+test('Drive sync fails closed when metadata omits or corrupts File.version', async () => {
+  await withDriveHarness(async ({ driveStore }) => {
+    const file = driveStore.seed('manifest', 'current-body');
+    for (const version of [undefined, 'not-a-version']) {
+      file.version = version;
+      await assert.rejects(
+        getFile('manifest'),
+        /valid revision validator; sync is paused to prevent overwrites/,
+      );
+    }
+  });
+});
+
+test('Concurrent Drive writers using one version cannot overwrite each other', async () => {
+  await withDriveHarness(async ({ driveStore }) => {
+    const created = await putFile('manifest', 'initial-body', { ifNoneMatch: '*' });
+    const write = (body) => withManifestLock(() => putFile('manifest', body, { ifMatch: created.etag }));
+    const results = await Promise.allSettled([write('device-a'), write('device-b')]);
+    assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+    const rejected = results.find((result) => result.status === 'rejected');
+    assert.equal(rejected.reason.status, 412);
+
+    const saved = await getFile('manifest');
+    assert.ok(['device-a', 'device-b'].includes(saved.body));
+    assert.equal(saved.etag, '"2"');
+    assert.equal(driveStore.files.size, 1);
+  });
 });
 
 test('Deletion recovery can untrash an existing Drive chunk', async () => {
@@ -1239,6 +1239,60 @@ test('Drive sync rejects requests without the shared-key session before accessin
     assert.equal(res.statusCode, 401);
     assert.equal(res.body.error, 'Sync authorization required.');
   });
+});
+
+test('Google sync route holds the shared lock for every Drive PUT', async () => {
+  const drive = require('../api/_lib/googleDrive');
+  const originalPutFile = drive.putFile;
+  const originalWithManifestLock = drive.withManifestLock;
+  const secret = 'test-sync-key';
+  const payload = Buffer.from(JSON.stringify({
+    v: 1,
+    exp: Math.floor(Date.now() / 1000) + 60,
+    sid: 'test-session',
+  })).toString('base64url');
+  const signature = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+  let insideLock = false;
+  let lockCalls = 0;
+  let putWasLocked = false;
+  drive.withManifestLock = async (work) => {
+    lockCalls++;
+    insideLock = true;
+    try { return await work(); } finally { insideLock = false; }
+  };
+  drive.putFile = async () => {
+    putWasLocked = insideLock;
+    return { etag: '"1"', unchanged: false };
+  };
+  try {
+    await withEnv({ SYNC_KEY: secret, GOOGLE_DRIVE_SYNC_ENABLED: 'true' }, async () => {
+      const req = {
+        method: 'POST',
+        url: '/api/sync?op=put&name=d%2Frecord.0',
+        headers: {
+          cookie: '__Host-3a_sync_session=' + payload + '.' + signature,
+          'x-3a-sync-protocol': '3',
+          'if-none-match': '*',
+          origin: 'https://3a-mission.example',
+          host: '3a-mission.example',
+        },
+        body: 'encrypted-record',
+        on(event, listener) {
+          if (event === 'data') listener(Buffer.from(this.body));
+          if (event === 'end') listener();
+        },
+      };
+      const res = makeResponse();
+      await googleSync(req, res);
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.headers.ETag, '"1"');
+      assert.equal(lockCalls, 1);
+      assert.equal(putWasLocked, true);
+    });
+  } finally {
+    drive.putFile = originalPutFile;
+    drive.withManifestLock = originalWithManifestLock;
+  }
 });
 
 test('Legacy Blob reads stay disabled unless migration is explicitly enabled', async () => {

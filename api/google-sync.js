@@ -312,7 +312,7 @@ module.exports = async (req, res) => {
           ifMatch: req.headers['if-match'],
           ifNoneMatch: req.headers['if-none-match'],
         });
-      const result = name === 'manifest' ? await drive.withManifestLock(write) : await write();
+      const result = await drive.withManifestLock(write);
       if (result.etag) res.setHeader('ETag', result.etag);
       res.status(200).json({ ok: true, bytes: Buffer.byteLength(body), unchanged: !!result.unchanged });
       return;
