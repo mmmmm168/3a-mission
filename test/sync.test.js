@@ -215,6 +215,7 @@ function makeGoogleDriveStore() {
   let nextId = 0;
   let nextVersion = 0;
   let failDeleteName = '';
+  let metadataFailure = '';
   function makeFile(name, body, trashed) {
     const file = {
       id: 'drive-file-' + (++nextId),
@@ -242,6 +243,7 @@ function makeGoogleDriveStore() {
     listedSpaces,
     seed(name, body, trashed) { return makeFile(name, body, trashed); },
     failDeleteOnce(name) { failDeleteName = name; },
+    failMetadataOnce(mode) { metadataFailure = mode || 'http'; },
     async fetch(input, options) {
       const url = new URL(String(input));
       requests.push({
@@ -297,6 +299,12 @@ function makeGoogleDriveStore() {
       if (fileMatch) {
         const file = files.get(decodeURIComponent(fileMatch[1]));
         if (!file) return new Response('', { status: 404 });
+        if (metadataFailure && url.searchParams.get('alt') !== 'media') {
+          const failure = metadataFailure;
+          metadataFailure = '';
+          if (failure === 'network') throw new Error('Simulated Drive network failure.');
+          return new Response('', { status: 503 });
+        }
         if (url.searchParams.get('alt') === 'media') {
           return new Response(file.body, { status: 200, headers: { 'content-type': 'text/plain' } });
         }
@@ -754,6 +762,16 @@ test('Drive sync fails closed when metadata omits or corrupts File.version', asy
         /valid revision validator; sync is paused to prevent overwrites/,
       );
     }
+  });
+});
+
+test('Drive metadata API and network failures do not return a stale validator', async () => {
+  await withDriveHarness(async ({ driveStore }) => {
+    driveStore.seed('manifest', 'current-body');
+    driveStore.failMetadataOnce('http');
+    await assert.rejects(getFile('manifest'), /Google Drive could not read sync metadata/);
+    driveStore.failMetadataOnce('network');
+    await assert.rejects(getFile('manifest'), /Simulated Drive network failure/);
   });
 });
 
