@@ -771,7 +771,11 @@ test('Drive metadata API and network failures do not return a stale validator', 
     driveStore.failMetadataOnce('http');
     await assert.rejects(getFile('manifest'), /Google Drive could not read sync metadata/);
     driveStore.failMetadataOnce('network');
-    await assert.rejects(getFile('manifest'), /Simulated Drive network failure/);
+    await assert.rejects(getFile('manifest'), (error) => {
+      assert.equal(error.code, 'GOOGLE_DRIVE_NETWORK_FAILED');
+      assert.equal(error.message, 'Google Drive request could not be completed.');
+      return true;
+    });
   });
 });
 
@@ -1256,7 +1260,65 @@ test('Drive sync rejects requests without the shared-key session before accessin
     await googleSync(req, res);
     assert.equal(res.statusCode, 401);
     assert.equal(res.body.error, 'Sync authorization required.');
+    assert.equal(res.body.code, 'SYNC_AUTH_REQUIRED');
+    assert.equal(res.headers['X-3A-Sync-Request-Id'], res.body.requestId);
+    assert.match(res.body.requestId, /^[a-f0-9]{32}$/);
   });
+});
+
+test('Google sync failures return correlation details and log no request data or raw errors', async () => {
+  const secret = 'test-sync-key';
+  const payload = Buffer.from(JSON.stringify({
+    v: 1, exp: Math.floor(Date.now() / 1000) + 60, sid: 'test-session',
+  })).toString('base64url');
+  const signature = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+  const drive = require('../api/_lib/googleDrive');
+  const originalGetFile = drive.getFile;
+  const originalConsoleError = console.error;
+  const logs = [];
+  drive.getFile = async () => { throw new Error('secret-token and private-payload'); };
+  console.error = (...args) => logs.push(args.join(' '));
+  try {
+    await withEnv({ SYNC_KEY: secret, GOOGLE_DRIVE_SYNC_ENABLED: 'true' }, async () => {
+      const req = {
+        method: 'GET',
+        url: '/api/sync?op=get&name=manifest',
+        headers: {
+          cookie: '__Host-3a_sync_session=' + payload + '.' + signature,
+          'x-3a-sync-protocol': '3',
+        },
+      };
+      const res = makeResponse();
+      await googleSync(req, res);
+
+      assert.equal(res.statusCode, 503);
+      assert.equal(res.body.code, 'GOOGLE_DRIVE_READ_FAILED');
+      assert.equal(res.headers['X-3A-Sync-Request-Id'], res.body.requestId);
+      assert.doesNotMatch(JSON.stringify(res.body), /secret-token|private-payload/);
+      assert.equal(logs.length, 1);
+      const record = JSON.parse(logs[0]);
+      assert.deepEqual({
+        event: record.event,
+        requestId: record.requestId,
+        operation: record.operation,
+        stage: record.stage,
+        code: record.code,
+        httpStatus: record.httpStatus,
+      }, {
+        event: 'google_sync_failure',
+        requestId: res.body.requestId,
+        operation: 'get',
+        stage: 'drive_read',
+        code: 'GOOGLE_DRIVE_READ_FAILED',
+        httpStatus: 503,
+      });
+      assert.ok(Number.isFinite(Date.parse(record.timestamp)));
+      assert.doesNotMatch(logs.join(' '), /secret-token|private-payload/);
+    });
+  } finally {
+    drive.getFile = originalGetFile;
+    console.error = originalConsoleError;
+  }
 });
 
 test('Google sync route holds the shared lock for every Drive PUT', async () => {
@@ -1519,4 +1581,14 @@ test('IndexedDB deletion is cancelled when its offline queue cannot be persisted
   );
   assert.equal(nativeDeletes, 0);
   assert.ok(listeners.some((event) => event.detail && event.detail.state === 'error'));
+});
+
+test('Cloud sync surfaces validated server diagnostic codes and request references', () => {
+  const html = fs.readFileSync(require.resolve('../index.html'), 'utf8');
+  const match = /<script id="cloud-sync">([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(match, 'cloud-sync script exists');
+  assert.match(match[1], /data\.code==='string'&&\/\^\[A-Z0-9_\]\{1,64\}\$/);
+  assert.match(match[1], /data\.requestId==='string'&&\/\^\[a-f0-9\]\{32\}\$/);
+  assert.match(match[1], /function diagnosticSuffix\(code,requestId\)/);
+  assert.match(match[1], /diagnosticSuffix\(e&&e\.code,e&&e\.requestId\)/);
 });

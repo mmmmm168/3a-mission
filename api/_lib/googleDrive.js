@@ -16,14 +16,19 @@ let cachedAccessExpiry = 0;
 
 function requiredEnv(name) {
   const value = process.env[name];
-  if (!value) throw new Error('Google Drive sync is not configured.');
+  if (!value) throw codedError('GOOGLE_DRIVE_CONFIG_MISSING', 'Google Drive sync is not configured.');
   return value;
 }
 
-function tokenStorageError(code, message) {
+function codedError(code, message, status) {
   const error = new Error(message);
   error.code = code;
+  if (Number.isInteger(status)) error.status = status;
   return error;
+}
+
+function tokenStorageError(code, message) {
+  return codedError(code, message);
 }
 
 function assertRefreshTokenStorageConfigured() {
@@ -113,6 +118,7 @@ function decryptToken(value) {
     return token;
   } catch (error) {
     if (error.message === 'Stored Google authorization is incomplete.') throw error;
+    if (error && error.code) throw error;
     throw new Error('Stored Google authorization failed its integrity check.');
   }
 }
@@ -184,7 +190,16 @@ async function loadRefreshToken() {
       'Stored Google authorization could not be read from private Blob storage.',
     );
   }
-  return text ? decryptToken(text) : null;
+  if (!text) return null;
+  try {
+    return decryptToken(text);
+  } catch (error) {
+    if (error && error.code) throw error;
+    throw tokenStorageError(
+      'GOOGLE_TOKEN_DECRYPT_FAILED',
+      'Stored Google authorization failed its integrity check.',
+    );
+  }
 }
 
 async function refreshAccessToken(force) {
@@ -202,23 +217,37 @@ async function refreshAccessToken(force) {
     );
   }
 
-  const response = await fetch(TOKEN_API, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: process.env.GOOGLE_CLIENT_ID,
-      client_secret: process.env.GOOGLE_CLIENT_SECRET,
-      refresh_token: stored.refresh_token,
-      grant_type: 'refresh_token',
-    }),
-    cache: 'no-store',
-  });
+  let response;
+  try {
+    response = await fetch(TOKEN_API, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: process.env.GOOGLE_CLIENT_ID,
+        client_secret: process.env.GOOGLE_CLIENT_SECRET,
+        refresh_token: stored.refresh_token,
+        grant_type: 'refresh_token',
+      }),
+      cache: 'no-store',
+    });
+  } catch (_) {
+    throw tokenStorageError(
+      'GOOGLE_TOKEN_REFRESH_NETWORK_FAILED',
+      'Google could not reach the central authorization service.',
+    );
+  }
   const token = await response.json().catch(() => ({}));
   if (!response.ok || typeof token.access_token !== 'string') {
     if (token.error === 'invalid_grant') {
-      throw new Error('Central Google authorization expired or was revoked. Reauthorize the central account.');
+      throw tokenStorageError(
+        'GOOGLE_OAUTH_REAUTH_REQUIRED',
+        'Central Google authorization expired or was revoked. Reauthorize the central account.',
+      );
     }
-    throw new Error('Google could not refresh the central Drive authorization.');
+    throw tokenStorageError(
+      'GOOGLE_TOKEN_REFRESH_FAILED',
+      'Google could not refresh the central Drive authorization.',
+    );
   }
   cachedAccessToken = token.access_token;
   cachedAccessExpiry = Date.now() + Math.max(0, Number(token.expires_in) || 0) * 1000;
@@ -227,10 +256,15 @@ async function refreshAccessToken(force) {
 
 async function driveRequest(path, options, retry) {
   const accessToken = await refreshAccessToken(false);
-  const response = await fetch(DRIVE_API + path, Object.assign({}, options, {
-    headers: Object.assign({}, options && options.headers, { Authorization: 'Bearer ' + accessToken }),
-    cache: 'no-store',
-  }));
+  let response;
+  try {
+    response = await fetch(DRIVE_API + path, Object.assign({}, options, {
+      headers: Object.assign({}, options && options.headers, { Authorization: 'Bearer ' + accessToken }),
+      cache: 'no-store',
+    }));
+  } catch (_) {
+    throw codedError('GOOGLE_DRIVE_NETWORK_FAILED', 'Google Drive request could not be completed.');
+  }
   if (response.status === 401 && !retry) {
     cachedAccessToken = '';
     cachedAccessExpiry = 0;
