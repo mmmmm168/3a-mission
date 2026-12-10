@@ -20,9 +20,37 @@ function requiredEnv(name) {
   return value;
 }
 
+function tokenStorageError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+function assertRefreshTokenStorageConfigured() {
+  const hasOidc = process.env.VERCEL_OIDC_TOKEN && process.env.BLOB_STORE_ID;
+  if (!hasOidc && !process.env.BLOB_READ_WRITE_TOKEN) {
+    throw tokenStorageError(
+      'GOOGLE_BLOB_CONFIG_MISSING',
+      'Private Vercel Blob storage is not configured.',
+    );
+  }
+}
+
 function encryptionKey() {
-  const key = Buffer.from(requiredEnv('GOOGLE_TOKEN_ENCRYPTION_KEY'), 'base64');
-  if (key.length !== 32) throw new Error('Google token encryption is not configured correctly.');
+  const value = process.env.GOOGLE_TOKEN_ENCRYPTION_KEY;
+  if (!value) {
+    throw tokenStorageError(
+      'GOOGLE_TOKEN_ENCRYPTION_KEY_MISSING',
+      'Google token encryption key is not configured.',
+    );
+  }
+  const key = Buffer.from(value, 'base64');
+  if (key.length !== 32) {
+    throw tokenStorageError(
+      'GOOGLE_TOKEN_ENCRYPTION_KEY_INVALID',
+      'Google token encryption key must decode to 32 bytes.',
+    );
+  }
   return key;
 }
 
@@ -93,20 +121,69 @@ async function saveRefreshToken(refreshToken, scope) {
   if (typeof refreshToken !== 'string' || !refreshToken) {
     throw new Error('Google did not provide offline authorization.');
   }
-  const encrypted = encryptToken({ refresh_token: refreshToken, scope: scope || '' });
-  await blobSdk().put(TOKEN_PATH, encrypted, {
-    access: 'private',
-    addRandomSuffix: false,
-    allowOverwrite: true,
-    contentType: 'application/json',
-    cacheControlMaxAge: 60,
-  });
+  assertRefreshTokenStorageConfigured();
+  const storedToken = { refresh_token: refreshToken, scope: scope || '' };
+  const encrypted = encryptToken(storedToken);
+  try {
+    await blobSdk().put(TOKEN_PATH, encrypted, {
+      access: 'private',
+      addRandomSuffix: false,
+      allowOverwrite: true,
+      contentType: 'application/json',
+      cacheControlMaxAge: 60,
+    });
+  } catch (_) {
+    throw tokenStorageError(
+      'GOOGLE_TOKEN_BLOB_WRITE_FAILED',
+      'Encrypted Google authorization could not be written to private Blob storage.',
+    );
+  }
   cachedAccessToken = '';
   cachedAccessExpiry = 0;
+  let savedText;
+  try {
+    savedText = await readBlobText(TOKEN_PATH);
+  } catch (_) {
+    throw tokenStorageError(
+      'GOOGLE_TOKEN_BLOB_VERIFY_FAILED',
+      'Encrypted Google authorization could not be read back from private Blob storage.',
+    );
+  }
+  if (!savedText) {
+    throw tokenStorageError(
+      'GOOGLE_TOKEN_BLOB_VERIFY_FAILED',
+      'Encrypted Google authorization could not be verified in private Blob storage.',
+    );
+  }
+  let verifiedToken;
+  try {
+    verifiedToken = decryptToken(savedText);
+  } catch (_) {
+    throw tokenStorageError(
+      'GOOGLE_TOKEN_BLOB_VERIFY_FAILED',
+      'Encrypted Google authorization could not be verified in private Blob storage.',
+    );
+  }
+  if (verifiedToken.refresh_token !== storedToken.refresh_token
+    || verifiedToken.scope !== storedToken.scope) {
+    throw tokenStorageError(
+      'GOOGLE_TOKEN_BLOB_VERIFY_FAILED',
+      'Encrypted Google authorization did not match the saved token.',
+    );
+  }
 }
 
 async function loadRefreshToken() {
-  const text = await readBlobText(TOKEN_PATH);
+  let text;
+  try {
+    text = await readBlobText(TOKEN_PATH);
+  } catch (error) {
+    if (error && error.code === 'GOOGLE_BLOB_CONFIG_MISSING') throw error;
+    throw tokenStorageError(
+      'GOOGLE_TOKEN_BLOB_READ_FAILED',
+      'Stored Google authorization could not be read from private Blob storage.',
+    );
+  }
   return text ? decryptToken(text) : null;
 }
 
@@ -118,7 +195,12 @@ async function refreshAccessToken(force) {
   requiredEnv('GOOGLE_CLIENT_ID');
   requiredEnv('GOOGLE_CLIENT_SECRET');
   const stored = await loadRefreshToken();
-  if (!stored) throw new Error('The central Google account has not authorized Drive sync.');
+  if (!stored) {
+    throw tokenStorageError(
+      'GOOGLE_TOKEN_BLOB_MISSING',
+      'Stored Google authorization is missing from private Blob storage.',
+    );
+  }
 
   const response = await fetch(TOKEN_API, {
     method: 'POST',
@@ -716,6 +798,7 @@ async function cleanupExpiredRecoveryCopies() {
 }
 
 module.exports = {
+  assertRefreshTokenStorageConfigured,
   checkDriveAccess,
   cleanupExpiredRecoveryCopies,
   closeRecoveryCopy,

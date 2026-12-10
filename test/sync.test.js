@@ -6,7 +6,8 @@ const fs = require('node:fs');
 const Module = require('node:module');
 const test = require('node:test');
 const vm = require('node:vm');
-const { authorizationUrl, verifyState } = require('../api/_lib/googleOauth');
+const { authorizationUrl, saveAuthorization, verifyState } = require('../api/_lib/googleOauth');
+const googleOAuthCallback = require('../api/google/oauth/callback');
 const scheduledRecoveryCleanup = require('../api/cron/recovery-cleanup');
 const {
   decryptToken,
@@ -101,6 +102,109 @@ function makeResponse() {
     send(value) { this.body = value; return this; },
     end() { this.ended = true; },
   };
+}
+
+function loadLegacyBlobSync(blob) {
+  const originalLoad = Module._load;
+  const routePath = require.resolve('../api/sync');
+  delete require.cache[routePath];
+  Module._load = function load(request, parent, isMain) {
+    if (request === '@vercel/blob') return blob;
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  try {
+    return require(routePath);
+  } finally {
+    Module._load = originalLoad;
+  }
+}
+
+function makeOAuthBlob(options) {
+  let savedBody = options && options.initialBody || '';
+  let readCount = 0;
+  const calls = [];
+  return {
+    calls,
+    getSavedBody() { return savedBody; },
+    async put(pathname, body, settings) {
+      calls.push({ operation: 'put', pathname, settings });
+      if (options && options.failWrite) throw new Error(options.failWrite);
+      savedBody = String(body);
+      return { etag: 'oauth-token-etag' };
+    },
+    async get(pathname, settings) {
+      calls.push({ operation: 'get', pathname, settings });
+      readCount++;
+      if (options && options.failReadAt === readCount) {
+        throw new Error(options.failReadMessage || 'mock Blob read failure');
+      }
+      if (options && options.missReadAt === readCount) return null;
+      if (!savedBody) return null;
+      return {
+        statusCode: 200,
+        stream: new Response(savedBody).body,
+        blob: { etag: 'oauth-token-etag' },
+      };
+    },
+  };
+}
+
+function makeOAuthFetch(options) {
+  const requests = [];
+  const consumedCodes = new Set();
+  return {
+    requests,
+    async fetch(input, init) {
+      const url = new URL(String(input));
+      requests.push({ url, init });
+      if (url.origin === 'https://oauth2.googleapis.com') {
+        const grantType = new URLSearchParams(init.body).get('grant_type');
+        if (grantType === 'authorization_code') {
+          const code = new URLSearchParams(init.body).get('code');
+          if (consumedCodes.has(code)) {
+            return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          consumedCodes.add(code);
+          return new Response(JSON.stringify({
+            refresh_token: 'mock-refresh-token-sensitive-marker',
+            scope: 'https://www.googleapis.com/auth/drive.appdata',
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (grantType === 'refresh_token') {
+          return new Response(JSON.stringify({ access_token: 'mock-access-token', expires_in: 3600 }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+      }
+      if (url.origin === 'https://www.googleapis.com') {
+        if (options && options.driveStatus) {
+          return new Response('{}', { status: options.driveStatus });
+        }
+        return new Response(JSON.stringify({ files: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error('Unexpected mocked OAuth request.');
+    },
+  };
+}
+
+function oauthTestEnvironment(overrides) {
+  return Object.assign({
+    GOOGLE_CLIENT_ID: 'mock-client-id',
+    GOOGLE_CLIENT_SECRET: 'mock-client-secret',
+    GOOGLE_REDIRECT_URI: 'https://3a-mission.vercel.app/api/google/oauth/callback',
+    GOOGLE_OAUTH_SETUP_SECRET: 'mock-oauth-setup-secret-32-characters',
+    GOOGLE_TOKEN_ENCRYPTION_KEY: Buffer.alloc(32, 21).toString('base64'),
+    BLOB_READ_WRITE_TOKEN: 'mock-blob-read-write-token',
+    GOOGLE_DRIVE_SYNC_ENABLED: 'false',
+    GOOGLE_DRIVE_MIGRATION_ENABLED: 'false',
+  }, overrides || {});
 }
 
 function makeGoogleDriveStore() {
@@ -300,25 +404,287 @@ test('OAuth state expires and token vault envelope authenticates its contents', 
 });
 
 test('Refresh-token vault writes encrypted content to private Blob storage', async () => {
-  let saved;
-  const blob = {
-    async put(pathname, body, options) {
-      saved = { pathname, body, options };
-      return { etag: 'vault-etag' };
-    },
-  };
+  const blob = makeOAuthBlob();
   await withEnv({
     GOOGLE_TOKEN_ENCRYPTION_KEY: Buffer.alloc(32, 11).toString('base64'),
+    BLOB_READ_WRITE_TOKEN: 'mock-blob-read-write-token',
   }, async () => withBlobSdk(blob, async () => {
     await saveRefreshToken('private-refresh-token', 'drive.appdata');
-    assert.equal(saved.pathname, '3a-sync-control/google-refresh-token.enc');
-    assert.equal(saved.options.access, 'private');
-    assert.equal(saved.body.includes('private-refresh-token'), false);
-    assert.deepEqual(decryptToken(saved.body), {
+    const put = blob.calls.find((call) => call.operation === 'put');
+    assert.equal(put.pathname, '3a-sync-control/google-refresh-token.enc');
+    assert.equal(put.settings.access, 'private');
+    assert.equal(blob.getSavedBody().includes('private-refresh-token'), false);
+    assert.deepEqual(decryptToken(blob.getSavedBody()), {
       refresh_token: 'private-refresh-token',
       scope: 'drive.appdata',
     });
+    assert.equal(blob.calls.filter((call) => call.operation === 'get').length, 1);
+    const get = blob.calls.find((call) => call.operation === 'get');
+    assert.equal(get.settings.access, 'private');
+    assert.equal(get.settings.useCache, false);
   }));
+});
+
+test('OAuth authorization verifies the encrypted private Blob token before Drive access', async () => {
+  const blob = makeOAuthBlob();
+  const network = makeOAuthFetch();
+  const originalFetch = global.fetch;
+  global.fetch = network.fetch;
+  try {
+    await withEnv(oauthTestEnvironment(), async () => withBlobSdk(blob, async () => {
+      const state = new URL(authorizationUrl()).searchParams.get('state');
+      await saveAuthorization('mock-oauth-code', state);
+
+      const put = blob.calls.find((call) => call.operation === 'put');
+      assert.equal(put.pathname, '3a-sync-control/google-refresh-token.enc');
+      assert.equal(put.settings.access, 'private');
+      assert.deepEqual(decryptToken(blob.getSavedBody()), {
+        refresh_token: 'mock-refresh-token-sensitive-marker',
+        scope: 'https://www.googleapis.com/auth/drive.appdata',
+      });
+      assert.equal(blob.calls.filter((call) => call.operation === 'get').length, 2);
+      assert.ok(network.requests.some((request) => request.url.pathname === '/drive/v3/files'));
+      assert.equal(process.env.GOOGLE_DRIVE_SYNC_ENABLED, 'false');
+      const savedBody = blob.getSavedBody();
+      await assert.rejects(
+        saveAuthorization('mock-oauth-code', state),
+        /Google did not issue offline authorization/,
+      );
+      assert.equal(blob.calls.filter((call) => call.operation === 'put').length, 1);
+      assert.equal(blob.getSavedBody(), savedBody);
+    }));
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('OAuth rejects missing private Blob configuration before exchanging the code', async () => {
+  const network = makeOAuthFetch();
+  const originalFetch = global.fetch;
+  global.fetch = network.fetch;
+  try {
+    await withEnv(oauthTestEnvironment({
+      VERCEL_OIDC_TOKEN: undefined,
+      BLOB_STORE_ID: undefined,
+      BLOB_READ_WRITE_TOKEN: undefined,
+    }), async () => {
+      const state = new URL(authorizationUrl()).searchParams.get('state');
+      await assert.rejects(
+        saveAuthorization('mock-oauth-code', state),
+        { code: 'GOOGLE_BLOB_CONFIG_MISSING' },
+      );
+      assert.equal(network.requests.length, 0);
+    });
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('OAuth callback reports Blob write and verification stages without exposing secrets', async () => {
+  const markers = [
+    'mock-refresh-token-sensitive-marker',
+    'fake-client-secret-marker',
+    'fake-blob-error-marker',
+  ];
+  const logged = [];
+  const originalError = console.error;
+  const originalFetch = global.fetch;
+  console.error = (...values) => logged.push(values.join(' '));
+  const network = makeOAuthFetch();
+  global.fetch = network.fetch;
+  try {
+    await withEnv(oauthTestEnvironment(), async () => {
+      const state = new URL(authorizationUrl()).searchParams.get('state');
+      const request = (code) => ({
+        method: 'GET',
+        url: '/api/google/oauth/callback?code=' + encodeURIComponent(code)
+          + '&state=' + encodeURIComponent(state),
+        headers: {},
+      });
+
+      const writeFailure = makeResponse();
+      const writeFailureBlob = makeOAuthBlob({
+        failWrite: 'fake-blob-error-marker',
+        initialBody: 'previous-encrypted-authorization',
+      });
+      await withBlobSdk(writeFailureBlob, async () => {
+        await googleOAuthCallback(request('write-failure-code'), writeFailure);
+      });
+      assert.equal(writeFailure.statusCode, 503);
+      assert.match(writeFailure.body, /could not be written to private Blob storage/);
+      assert.equal(writeFailureBlob.getSavedBody(), 'previous-encrypted-authorization');
+
+      const verificationFailure = makeResponse();
+      await withBlobSdk(makeOAuthBlob({ missReadAt: 1 }), async () => {
+        await googleOAuthCallback(request('verify-failure-code'), verificationFailure);
+      });
+      assert.equal(verificationFailure.statusCode, 503);
+      assert.match(verificationFailure.body, /could not be verified in private Blob storage/);
+
+      const requestCountBeforeMissingConfig = network.requests.length;
+      const missingConfiguration = makeResponse();
+      await withEnv({
+        VERCEL_OIDC_TOKEN: undefined,
+        BLOB_STORE_ID: undefined,
+        BLOB_READ_WRITE_TOKEN: undefined,
+      }, async () => withBlobSdk(makeOAuthBlob(), async () => {
+        await googleOAuthCallback(request('missing-config-code'), missingConfiguration);
+      }));
+      assert.equal(missingConfiguration.statusCode, 503);
+      assert.match(missingConfiguration.body, /Private Blob storage is not configured/);
+      assert.equal(network.requests.length, requestCountBeforeMissingConfig);
+
+      const output = JSON.stringify({ logged, writeFailure: writeFailure.body, verificationFailure: verificationFailure.body });
+      for (const marker of markers) assert.equal(output.includes(marker), false);
+      assert.match(logged.join(' '), /GOOGLE_TOKEN_BLOB_WRITE_FAILED/);
+      assert.match(logged.join(' '), /GOOGLE_TOKEN_BLOB_VERIFY_FAILED/);
+    });
+  } finally {
+    console.error = originalError;
+    global.fetch = originalFetch;
+  }
+});
+
+test('OAuth rejects missing or malformed token encryption keys without writing to Blob', async () => {
+  const blob = makeOAuthBlob();
+  for (const [key, code] of [
+    [undefined, 'GOOGLE_TOKEN_ENCRYPTION_KEY_MISSING'],
+    [Buffer.alloc(16, 5).toString('base64'), 'GOOGLE_TOKEN_ENCRYPTION_KEY_INVALID'],
+  ]) {
+    await withEnv({
+      GOOGLE_TOKEN_ENCRYPTION_KEY: key,
+      BLOB_READ_WRITE_TOKEN: 'mock-blob-read-write-token',
+    }, async () => withBlobSdk(blob, async () => {
+      await assert.rejects(
+        saveRefreshToken('mock-refresh-token', 'drive.appdata'),
+        { code },
+      );
+      assert.equal(blob.calls.length, 0);
+    }));
+  }
+});
+
+test('OAuth callback reports token read and Drive access verification failures safely', async () => {
+  const originalError = console.error;
+  const originalFetch = global.fetch;
+  console.error = () => {};
+  try {
+    await withEnv(oauthTestEnvironment(), async () => {
+      const state = new URL(authorizationUrl()).searchParams.get('state');
+      const request = {
+        method: 'GET',
+        url: '/api/google/oauth/callback?code=mock-code&state=' + encodeURIComponent(state),
+        headers: {},
+      };
+
+      const readFailure = makeResponse();
+      const readFailBlob = makeOAuthBlob({ failReadAt: 2, failReadMessage: 'private-token-canary' });
+      global.fetch = makeOAuthFetch().fetch;
+      await withBlobSdk(readFailBlob, async () => {
+        await googleOAuthCallback(request, readFailure);
+      });
+      assert.equal(readFailure.statusCode, 503);
+      assert.match(readFailure.body, /could not be read from private Blob storage/);
+      assert.doesNotMatch(readFailure.body, /private-token-canary/);
+
+      const driveFailure = makeResponse();
+      global.fetch = makeOAuthFetch({ driveStatus: 403 }).fetch;
+      await withBlobSdk(makeOAuthBlob(), async () => {
+        await googleOAuthCallback(request, driveFailure);
+      });
+      assert.equal(driveFailure.statusCode, 503);
+      assert.match(driveFailure.body, /Google Drive app-data access could not be verified/);
+    });
+  } finally {
+    console.error = originalError;
+    global.fetch = originalFetch;
+  }
+});
+
+test('OAuth callback rejects missing parameters and invalid state without storage access', async () => {
+  const blob = makeOAuthBlob();
+  const network = makeOAuthFetch();
+  const originalFetch = global.fetch;
+  const originalError = console.error;
+  global.fetch = network.fetch;
+  console.error = () => {};
+  try {
+    await withEnv(oauthTestEnvironment(), async () => withBlobSdk(blob, async () => {
+      for (const url of [
+        '/api/google/oauth/callback',
+        '/api/google/oauth/callback?error=access_denied',
+        '/api/google/oauth/callback?code=mock-code',
+        '/api/google/oauth/callback?code=mock-code&state=invalid',
+      ]) {
+        const response = makeResponse();
+        await googleOAuthCallback({ method: 'GET', url, headers: {} }, response);
+        assert.equal(response.statusCode, 400);
+        assert.doesNotMatch(response.body, /mock-code|mock-client-secret/);
+      }
+      assert.equal(network.requests.length, 0);
+      assert.equal(blob.calls.length, 0);
+    }));
+  } finally {
+    global.fetch = originalFetch;
+    console.error = originalError;
+  }
+});
+
+test('Legacy Blob sync still writes and reads private records with Drive disabled', async () => {
+  const objects = new Map();
+  const calls = [];
+  const legacySync = loadLegacyBlobSync({
+    async list(options) {
+      calls.push({ operation: 'list', options });
+      return { blobs: [], hasMore: false };
+    },
+    async put(pathname, body, options) {
+      calls.push({ operation: 'put', pathname, options });
+      objects.set(pathname, String(body));
+      return { pathname };
+    },
+    async get(pathname, options) {
+      calls.push({ operation: 'get', pathname, options });
+      if (!objects.has(pathname)) return null;
+      return { statusCode: 200, stream: new Response(objects.get(pathname)).body };
+    },
+    async del() {},
+  });
+  const secret = 'mock-legacy-sync-key';
+  const request = (method, url, headers, body) => ({
+    method,
+    url,
+    headers,
+    body,
+    on(event, listener) {
+      if (event === 'data') listener(Buffer.from(this.body || ''));
+      if (event === 'end') listener();
+    },
+  });
+
+  await withEnv({ SYNC_KEY: secret, GOOGLE_DRIVE_SYNC_ENABLED: 'false' }, async () => {
+    const authorizeResponse = makeResponse();
+    await legacySync(request('POST', '/api/sync?op=authorize', {
+      origin: 'https://3a-mission.example',
+      host: '3a-mission.example',
+    }, 'key=' + encodeURIComponent(secret)), authorizeResponse);
+    assert.equal(authorizeResponse.statusCode, 200);
+    const cookie = authorizeResponse.headers['Set-Cookie'].split(';')[0];
+
+    const writeResponse = makeResponse();
+    await legacySync(request('POST', '/api/sync?op=put&name=manifest', {
+      cookie,
+    }, 'encrypted-legacy-record'), writeResponse);
+    assert.equal(writeResponse.statusCode, 200);
+
+    const readResponse = makeResponse();
+    await legacySync(request('GET', '/api/sync?op=get&name=manifest', {
+      cookie,
+    }), readResponse);
+    assert.equal(readResponse.statusCode, 200);
+    assert.equal(readResponse.body, 'encrypted-legacy-record');
+    assert.ok(calls.every((call) => !call.options || call.options.access === 'private'));
+  });
 });
 
 test('Manifest lock serializes writers using Blob ETag conditions', async () => {

@@ -1,7 +1,11 @@
 'use strict';
 
 const crypto = require('crypto');
-const { checkDriveAccess, saveRefreshToken } = require('./googleDrive');
+const {
+  assertRefreshTokenStorageConfigured,
+  checkDriveAccess,
+  saveRefreshToken,
+} = require('./googleDrive');
 const SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
 const AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 
@@ -90,6 +94,7 @@ async function exchangeCode(code) {
 
 async function saveAuthorization(code, state) {
   if (!verifyState(state)) throw new Error('Google OAuth state is invalid or expired.');
+  assertRefreshTokenStorageConfigured();
   const token = await exchangeCode(code);
   await saveRefreshToken(token.refresh_token, token.scope);
   await checkDriveAccess();
