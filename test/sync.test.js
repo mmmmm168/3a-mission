@@ -1660,6 +1660,104 @@ test('IndexedDB deletion is cancelled when its offline queue cannot be persisted
   assert.ok(listeners.some((event) => event.detail && event.detail.state === 'error'));
 });
 
+test('Cloud sync prompts for authorization before blocking on Drive readiness', async () => {
+  const html = fs.readFileSync(require.resolve('../index.html'), 'utf8');
+  const match = /<script id="cloud-sync">([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(match, 'cloud-sync script exists');
+
+  const values = new Map();
+  class Storage {
+    get length() { return values.size; }
+    key(index) { return Array.from(values.keys())[index] || null; }
+    getItem(key) { return values.has(key) ? values.get(key) : null; }
+    setItem(key, value) { values.set(String(key), String(value)); }
+    removeItem(key) { values.delete(String(key)); }
+    clear() { values.clear(); }
+  }
+  class IDBObjectStore {
+    put() { return {}; }
+    add() { return {}; }
+    delete() { return {}; }
+    clear() { return {}; }
+  }
+  let promptRoot = null;
+  const createElement = () => ({
+    className: '',
+    id: '',
+    innerHTML: '',
+    appendChild() {},
+    focus() {},
+    remove() {},
+    querySelector(selector) {
+      return selector === '#csIn' ? { value: '', focus() {} } : null;
+    },
+  });
+  const document = {
+    documentElement: { classList: { contains: () => false } },
+    body: { appendChild(element) { if (element.id === 'csRoot') promptRoot = element; } },
+    head: { appendChild() {} },
+    getElementById() { return null; },
+    createElement,
+    addEventListener() {},
+  };
+  const window = {
+    addEventListener() {},
+    dispatchEvent() {},
+  };
+  window.top = window;
+  const requests = [];
+  const sandbox = {
+    Storage,
+    localStorage: new Storage(),
+    IDBObjectStore,
+    document,
+    location: {
+      protocol: 'https:',
+      href: 'https://3a-mission.example/',
+      hash: '',
+      pathname: '/',
+      search: '',
+    },
+    history: { replaceState() {} },
+    window,
+    CustomEvent: class CustomEvent { constructor(type, options) { this.type = type; this.detail = options.detail; } },
+    fetch: async (url) => {
+      requests.push(String(url));
+      return {
+        ok: true,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          configured: false,
+          auth: false,
+          driveConfigured: true,
+          driveReady: false,
+          driveErrorCode: 'GOOGLE_TOKEN_BLOB_READ_FAILED',
+        }),
+      };
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    TextEncoder,
+    TextDecoder,
+    URL,
+    URLSearchParams,
+  };
+
+  vm.runInNewContext(match[1], sandbox);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(requests.length, 1);
+  assert.match(requests[0], /op=ping/);
+  assert.ok(promptRoot);
+  const promptMarkup = promptRoot.innerHTML;
+  assert.match(promptMarkup, /<h2>Sync key<\/h2>/);
+  assert.match(promptMarkup, /type="password"/);
+  assert.equal(sandbox.window.__cloud.isOn(), false);
+});
+
 test('Cloud sync surfaces validated server diagnostic codes and request references', () => {
   const html = fs.readFileSync(require.resolve('../index.html'), 'utf8');
   const match = /<script id="cloud-sync">([\s\S]*?)<\/script>/.exec(html);

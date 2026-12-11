@@ -612,12 +612,13 @@ async function boot(){
  if(legacyKeyCleanupFailed||syncLinkCleanupFailed){setStatus('error','Could not remove a previously stored sync key from this browser.');booted=true;return}
  let ping=null;
  try{const r=await fetch(new URL('api/sync?op=ping',location.href),{cache:'no-store',credentials:'same-origin'});if(r.ok&&/json/.test(r.headers.get('content-type')||''))ping=await r.json()}catch(e){}
+ if(!ping){setStatus('error','Offline.');booted=true;window.addEventListener('online',()=>boot(),{once:true});return}
  migrationAvailable=!!(ping&&ping.migrationAvailable);
  migrationError=(ping&&ping.migrationError)||'';
  migrationRequired=!!(migrationAvailable&&!ping.driveManifestPresent&&(ping.legacyManifestPresent||migrationError));
- if(!ping||!ping.configured){setStatus('error',ping?(ping.driveError||ping.blobError||ping.error||'Sync is not set up on the server.')+diagnosticSuffix(ping.driveErrorCode,ping.requestId):'Offline.');booted=true;window.addEventListener('online',()=>boot(),{once:true});return}
  if(!ping.auth){authorized=false;booted=true;if(lget(K_SKIP)==='1'){setStatus('nokey','');return}
   await askKey({});return}
+ if(!ping.configured){setStatus('error',(ping.driveError||ping.blobError||ping.error||'Sync is not set up on the server.')+diagnosticSuffix(ping.driveErrorCode,ping.requestId));booted=true;window.addEventListener('online',()=>boot(),{once:true});return}
  authorized=true;
  try{CK=await loadCryptoKey()}catch(e){setStatus('error','The local sync encryption key could not be loaded.');booted=true;return}
  if(!CK){booted=true;await askKey({intro:'Enter your existing sync key once to unlock encryption on this browser.'});return}
