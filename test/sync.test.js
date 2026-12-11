@@ -752,6 +752,83 @@ test('Drive File.version supports creation, polling, changed revisions, and stal
   });
 });
 
+test('Retry after a successful Drive write returns the current validator without writing again', async () => {
+  await withDriveHarness(async ({ driveStore }) => {
+    const created = await putFile('manifest', 'initial-body', { ifNoneMatch: '*' });
+    const firstWrite = await putFile('manifest', 'committed-body', { ifMatch: created.etag });
+    const updateCount = () => driveStore.requests.filter((request) => (
+      request.method === 'PATCH' && request.url.includes('/upload/drive/v3/files/')
+    )).length;
+    const writesAfterCommit = updateCount();
+
+    const retry = await putFile('manifest', 'committed-body', { ifMatch: created.etag });
+
+    assert.deepEqual(retry, { etag: firstWrite.etag, unchanged: true });
+    assert.equal(updateCount(), writesAfterCommit);
+    assert.deepEqual(await getFile('manifest'), { body: 'committed-body', etag: firstWrite.etag });
+  });
+});
+
+test('Retry with stale validator cannot overwrite newer Drive content', async () => {
+  await withDriveHarness(async () => {
+    const created = await putFile('manifest', 'initial-body', { ifNoneMatch: '*' });
+    const newer = await putFile('manifest', 'newer-device-body', { ifMatch: created.etag });
+
+    await assert.rejects(
+      putFile('manifest', 'stale-retry-body', { ifMatch: created.etag }),
+      (error) => error.status === 412,
+    );
+    const saved = await getFile('manifest');
+    assert.equal(saved.body, 'newer-device-body');
+    assert.equal(saved.etag, newer.etag);
+  });
+});
+
+test('Google Sync returns the current ETag after an idempotent retry', async () => {
+  const secret = 'test-sync-key';
+  const payload = Buffer.from(JSON.stringify({
+    v: 1, exp: Math.floor(Date.now() / 1000) + 60, sid: 'test-session',
+  })).toString('base64url');
+  const signature = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+  const cookie = '__Host-3a_sync_session=' + payload + '.' + signature;
+
+  await withDriveHarness(async () => withEnv({
+    SYNC_KEY: secret,
+    GOOGLE_DRIVE_SYNC_ENABLED: 'true',
+  }, async () => {
+    const sendPut = async (body, conditions) => {
+      const req = {
+        method: 'POST',
+        url: '/api/sync?op=put&name=manifest',
+        headers: Object.assign({
+          cookie,
+          'x-3a-sync-protocol': '3',
+          origin: 'https://3a-mission.example',
+          host: '3a-mission.example',
+        }, conditions),
+        body,
+        on(event, listener) {
+          if (event === 'data') listener(Buffer.from(this.body));
+          if (event === 'end') listener();
+        },
+      };
+      const res = makeResponse();
+      await googleSync(req, res);
+      return res;
+    };
+
+    const created = await sendPut('initial-body', { 'if-none-match': '*' });
+    const committed = await sendPut('committed-body', { 'if-match': created.headers.ETag });
+    const retry = await sendPut('committed-body', { 'if-match': created.headers.ETag });
+
+    assert.equal(created.statusCode, 200);
+    assert.equal(committed.statusCode, 200);
+    assert.equal(retry.statusCode, 200);
+    assert.equal(retry.headers.ETag, committed.headers.ETag);
+    assert.equal(retry.body.unchanged, true);
+  }));
+});
+
 test('Drive sync fails closed when metadata omits or corrupts File.version', async () => {
   await withDriveHarness(async ({ driveStore }) => {
     const file = driveStore.seed('manifest', 'current-body');
@@ -1591,4 +1668,5 @@ test('Cloud sync surfaces validated server diagnostic codes and request referenc
   assert.match(match[1], /data\.requestId==='string'&&\/\^\[a-f0-9\]\{32\}\$/);
   assert.match(match[1], /function diagnosticSuffix\(code,requestId\)/);
   assert.match(match[1], /diagnosticSuffix\(e&&e\.code,e&&e\.requestId\)/);
+  assert.match(match[1], /if\(op==='put'&&r\.headers\.get\('etag'\)\)apiEtags\[o\.name\]=r\.headers\.get\('etag'\)/);
 });

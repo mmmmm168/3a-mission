@@ -486,6 +486,8 @@ async function putFile(name, body, conditions) {
 
   const etag = current ? await fileValidator(current.id) : null;
   if (current && (!etag || etag !== ifMatch)) {
+    const existing = await getFile(name);
+    if (existing && existing.body === body) return { etag: existing.etag, unchanged: true };
     const error = new Error('Sync revision changed; refresh and retry.');
     error.status = 412;
     throw error;
